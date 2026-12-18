@@ -1183,6 +1183,251 @@ pm_assert_same(
 	'Finding 4: URL rewriter uses new prefix after offload updates attachment metadata'
 );
 
+// -----------------------------------------------------------------------------
+// 16. Regression: Failed --force re-upload preserves local latest version until retry succeeds
+// -----------------------------------------------------------------------------
+delete_post_meta( 237, Penalis_Media_Offloader::META_STATUS );
+file_put_contents( $tmp_uploads_dir . '/2026/12/force-update.jpg', 'old-content' );
+update_post_meta( 114, '_wp_attached_file', '2026/12/force-update.jpg' );
+update_post_meta( 114, '_wp_attachment_metadata', array( 'file' => '2026/12/force-update.jpg' ) );
+$force_init = $prune_offloader->offload_attachment( 114, null, false );
+pm_assert_same( true, $force_init['ok'], 'Force-update setup: initial offload succeeds' );
+pm_assert_same( 'old-content', $fake_client->objects['wp-content/uploads/2026/12/force-update.jpg'], 'Force-update setup: old content in R2' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/force-update.jpg' ), 'Force-update setup: old local copy pruned' );
+
+// Write newer local content on the same key and fail forced re-upload.
+file_put_contents( $tmp_uploads_dir . '/2026/12/force-update.jpg', 'new-content' );
+$fake_client->fail_put_keys['wp-content/uploads/2026/12/force-update.jpg'] = true;
+$force_fail = $prune_offloader->offload_attachment( 114, null, true );
+pm_assert_same( false, $force_fail['ok'], 'Regression 1: forced re-upload fails cleanly on R2 PUT error' );
+pm_assert_same( 'failed', get_post_meta( 114, Penalis_Media_Offloader::META_STATUS, true ), 'Regression 1: status becomes failed' );
+$meta_114_fail = get_post_meta( 114, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_true( in_array( '2026/12/force-update.jpg', $meta_114_fail['synced_files'], true ), 'Regression 1: previous synced key stays recorded in synced_files' );
+pm_assert_true( in_array( '2026/12/force-update.jpg', $meta_114_fail['failed_files'], true ), 'Regression 1: failed latest upload recorded in failed_files' );
+pm_assert_same( 'new-content', file_get_contents( $tmp_uploads_dir . '/2026/12/force-update.jpg' ), 'Regression 1: newer local file kept intact on forced failure' );
+pm_assert_same( 'old-content', $fake_client->objects['wp-content/uploads/2026/12/force-update.jpg'], 'Regression 1: R2 object remains old content before retry succeeds' );
+
+// Retrying while R2 still fails must attempt PUT (not false skip) and still keep local file.
+$puts_before_retry_fail = $fake_client->put_calls;
+$retry_fail_res         = $prune_offloader->offload_attachment( 114, null, false );
+pm_assert_same( false, $retry_fail_res['ok'], 'Regression 1: retry while R2 failing reports failed' );
+pm_assert_same( $puts_before_retry_fail + 1, $fake_client->put_calls, 'Regression 1: non-forced retry actually attempts PUT instead of skipping' );
+pm_assert_same( 'new-content', file_get_contents( $tmp_uploads_dir . '/2026/12/force-update.jpg' ), 'Regression 1: newer local file not deleted while PUT fails' );
+
+// Clear failure and run retry batch: must upload new-content first, then prune local copy.
+$fake_client->fail_put_keys        = array();
+$meta_114_retry                    = get_post_meta( 114, Penalis_Media_Offloader::META_DATA, true );
+$meta_114_retry['next_retry_at']   = time() - 10;
+update_post_meta( 114, Penalis_Media_Offloader::META_DATA, $meta_114_retry );
+
+$puts_before_retry_ok = $fake_client->put_calls;
+$retry_114_summary    = $prune_offloader->retry_failed_batch( 10 );
+pm_assert_same( 1, $retry_114_summary['synced'], 'Regression 1: cron retry syncs attachment 114 once R2 recovers' );
+pm_assert_same( $puts_before_retry_ok + 1, $fake_client->put_calls, 'Regression 1: cron retry executes PUT to upload new content' );
+pm_assert_same( 'synced', get_post_meta( 114, Penalis_Media_Offloader::META_STATUS, true ), 'Regression 1: attachment 114 returns to synced' );
+$meta_114_done = get_post_meta( 114, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( array(), $meta_114_done['failed_files'], 'Regression 1: failed_files cleared after successful retry' );
+pm_assert_same( 'new-content', $fake_client->objects['wp-content/uploads/2026/12/force-update.jpg'], 'Regression 1: R2 object updated to latest local content' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/force-update.jpg' ), 'Regression 1: local file removed only after latest content synced to R2' );
+
+// -----------------------------------------------------------------------------
+// 17. Regression: Failed prefix migration on pruned attachment keeps active old R2 target
+// -----------------------------------------------------------------------------
+$fake_client->objects['legacy-uploads/2026/12/pruned-migrate.jpg'] = 'pruned-legacy-bytes';
+update_post_meta( 115, '_wp_attached_file', '2026/12/pruned-migrate.jpg' );
+update_post_meta( 115, '_wp_attachment_metadata', array( 'file' => '2026/12/pruned-migrate.jpg' ) );
+update_post_meta( 115, Penalis_Media_Offloader::META_STATUS, 'synced' );
+update_post_meta(
+	115,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'     => 'penalis-media',
+		'prefix'     => 'legacy-uploads',
+		'files'      => array( '2026/12/pruned-migrate.jpg' ),
+		'local_kept' => false,
+	)
+);
+
+pm_assert_same(
+	'https://media.penalis.com/legacy-uploads/2026/12/pruned-migrate.jpg',
+	$new_prefix_rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/pruned-migrate.jpg', 115 ),
+	'Regression 2 setup: URL resolves via legacy-uploads before migration attempt'
+);
+
+$migrate_fail_1 = $new_prefix_offloader->offload_attachment( 115, null, false );
+pm_assert_same( false, $migrate_fail_1['ok'], 'Regression 2: prefix migration fails when local file is already pruned' );
+pm_assert_same( 'failed', get_post_meta( 115, Penalis_Media_Offloader::META_STATUS, true ), 'Regression 2: status becomes failed' );
+$meta_115_fail1 = get_post_meta( 115, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( 'legacy-uploads', $meta_115_fail1['prefix'], 'Regression 2: active serving prefix stays legacy-uploads on failed migration' );
+pm_assert_same( array( '2026/12/pruned-migrate.jpg' ), $meta_115_fail1['synced_files'], 'Regression 2: legacy synced_files preserved for active target' );
+pm_assert_same( array(), $meta_115_fail1['failed_files'], 'Regression 2: active target failed_files stays empty' );
+pm_assert_same( false, $meta_115_fail1['local_kept'], 'Regression 2: local_kept=false preserved' );
+pm_assert_same( 'media-v2', $meta_115_fail1['pending_target']['prefix'], 'Regression 2: attempted target recorded under pending_target' );
+pm_assert_same( 1, $meta_115_fail1['attempts'], 'Regression 2: first migration failure records attempts=1' );
+pm_assert_same(
+	'https://media.penalis.com/legacy-uploads/2026/12/pruned-migrate.jpg',
+	$new_prefix_rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/pruned-migrate.jpg', 115 ),
+	'Regression 2: attachment URL stays pointing to working legacy-uploads R2 object after failed migration'
+);
+
+// Repeated failure increments pending target attempts while keeping old target intact.
+$migrate_fail_2 = $new_prefix_offloader->offload_attachment( 115, null, false );
+$meta_115_fail2 = get_post_meta( 115, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( false, $migrate_fail_2['ok'], 'Regression 2: repeated migration attempt fails while local file missing' );
+pm_assert_same( 2, $meta_115_fail2['attempts'], 'Regression 2: pending target failure increments attempts to 2' );
+pm_assert_same( 'legacy-uploads', $meta_115_fail2['prefix'], 'Regression 2: legacy prefix remains preserved after repeated failures' );
+
+// Restore missing local file on demand from preserved legacy-uploads prefix, then migrate to media-v2.
+$restored_115 = $new_prefix_offloader->on_load_image_to_edit_path( $tmp_uploads_dir . '/2026/12/pruned-migrate.jpg', 115, 'full' );
+pm_assert_same( 'pruned-legacy-bytes', file_get_contents( $restored_115 ), 'Regression 2: missing local file can still restore from preserved legacy-uploads object' );
+$migrate_ok = $new_prefix_offloader->offload_attachment( 115, null, false );
+pm_assert_same( true, $migrate_ok['ok'], 'Regression 2: migration to new prefix succeeds once local file is restored' );
+pm_assert_same( 'pruned-legacy-bytes', $fake_client->objects['media-v2/2026/12/pruned-migrate.jpg'], 'Regression 2: object uploaded under media-v2 prefix' );
+$meta_115_done = get_post_meta( 115, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( 'media-v2', $meta_115_done['prefix'], 'Regression 2: active prefix switches to media-v2 once confirmed' );
+pm_assert_true( ! isset( $meta_115_done['pending_target'] ), 'Regression 2: pending_target removed after migration succeeds' );
+pm_assert_same(
+	'https://media.penalis.com/media-v2/2026/12/pruned-migrate.jpg',
+	$new_prefix_rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/pruned-migrate.jpg', 115 ),
+	'Regression 2: attachment URL switches to media-v2 after successful migration'
+);
+
+// -----------------------------------------------------------------------------
+// 18. Regression: $wpdb filter_content LIKE fallback resolves WebP derivative past unrelated exact hit
+// -----------------------------------------------------------------------------
+update_post_meta( 116, '_wp_attached_file', '2026/12/matched.jpg' );
+update_post_meta( 116, Penalis_Media_Offloader::META_STATUS, 'synced' );
+update_post_meta(
+	116,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'       => 'penalis-media',
+		'prefix'       => 'wp-content/uploads',
+		'files'        => array( '2026/12/matched.jpg', '2026/12/matched-300x200.webp' ),
+		'synced_files' => array( '2026/12/matched.jpg', '2026/12/matched-300x200.webp' ),
+		'failed_files' => array(),
+	)
+);
+update_post_meta( 117, '_wp_attached_file', '2026/12/matched.webp' );
+update_post_meta( 117, Penalis_Media_Offloader::META_STATUS, 'synced' );
+update_post_meta(
+	117,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'       => 'penalis-media',
+		'prefix'       => 'wp-content/uploads',
+		'files'        => array( '2026/12/matched.webp' ),
+		'synced_files' => array( '2026/12/matched.webp' ),
+		'failed_files' => array(),
+	)
+);
+
+$fake_wpdb = new class() {
+	public string $posts    = 'wpec_posts';
+	public string $postmeta = 'wpec_postmeta';
+	/** @var string[] */
+	public array $queries   = array();
+
+	public function esc_like( string $text ): string {
+		return addcslashes( $text, '_%\\' );
+	}
+
+	public function prepare( string $query, ...$args ): string {
+		if ( 1 === count( $args ) && is_array( $args[0] ) ) {
+			$args = $args[0];
+		}
+
+		$index    = 0;
+		$prepared = preg_replace_callback(
+			'/%(?:s|d)/',
+			static function ( array $matches ) use ( &$args, &$index ): string {
+				$val = $args[ $index ] ?? '';
+				++$index;
+				if ( '%d' === $matches[0] ) {
+					return (string) (int) $val;
+				}
+				return "'" . str_replace( "'", "''", (string) $val ) . "'";
+			},
+			$query
+		);
+
+		return is_string( $prepared ) ? $prepared : $query;
+	}
+
+	public function get_col( string $sql ): array {
+		$this->queries[] = $sql;
+		$matched         = array();
+
+		if ( preg_match( '/pm\.meta_value IN \(([^)]+)\)/', $sql, $in_match ) ) {
+			preg_match_all( "/'([^']*)'/", $in_match[1], $val_matches );
+			$targets = $val_matches[1] ?? array();
+			foreach ( $GLOBALS['pm_test_post_meta'] as $post_id => $meta_map ) {
+				$attached = isset( $meta_map['_wp_attached_file'] ) && is_string( $meta_map['_wp_attached_file'] )
+					? ltrim( str_replace( '\\', '/', $meta_map['_wp_attached_file'] ), '/' )
+					: '';
+				if ( '' !== $attached && in_array( $attached, $targets, true ) ) {
+					$matched[] = (int) $post_id;
+				}
+			}
+			rsort( $matched );
+			return array_slice( $matched, 0, 20 );
+		}
+
+		if ( preg_match( "/pm\.meta_value LIKE '([^']*)'/", $sql, $like_match ) ) {
+			$unescaped = strtr(
+				$like_match[1],
+				array(
+					'\_' => '_',
+					'\%' => '%',
+					'\\\\' => '\\',
+				)
+			);
+			$prefix    = rtrim( $unescaped, '%' );
+			foreach ( $GLOBALS['pm_test_post_meta'] as $post_id => $meta_map ) {
+				$attached = isset( $meta_map['_wp_attached_file'] ) && is_string( $meta_map['_wp_attached_file'] )
+					? ltrim( str_replace( '\\', '/', $meta_map['_wp_attached_file'] ), '/' )
+					: '';
+				if ( '' !== $prefix && '' !== $attached && 0 === strpos( $attached, $prefix ) ) {
+					$matched[] = (int) $post_id;
+				}
+			}
+			rsort( $matched );
+			return array_slice( $matched, 0, 50 );
+		}
+
+		return array();
+	}
+};
+
+$wpdb_rewriter = new Penalis_Media_URL_Rewriter( $content_cfg );
+$wpdb_html     = '<p>'
+	. '<img src="https://penalis.com/wp-content/uploads/2026/12/matched-300x200.webp"> '
+	. '<a href="https://penalis.com/wp-content/uploads/2026/12/matched.webp">webp</a> '
+	. '<img src="https://penalis.com/wp-content/uploads/2026/12/matched-999x999.webp">'
+	. '</p>';
+
+$GLOBALS['wpdb'] = $fake_wpdb;
+try {
+	$wpdb_out = $wpdb_rewriter->filter_content( $wpdb_html );
+} finally {
+	unset( $GLOBALS['wpdb'] );
+}
+
+pm_assert_true( false !== strpos( $wpdb_out, 'src="https://media.penalis.com/wp-content/uploads/2026/12/matched-300x200.webp"' ), 'Regression 3: $wpdb fallback LIKE resolves WebP sub-size owned by matched.jpg past exact matched.webp hit' );
+pm_assert_true( false !== strpos( $wpdb_out, 'href="https://media.penalis.com/wp-content/uploads/2026/12/matched.webp"' ), 'Regression 3: $wpdb exact query resolves matched.webp' );
+pm_assert_true( false !== strpos( $wpdb_out, 'src="https://penalis.com/wp-content/uploads/2026/12/matched-999x999.webp"' ), 'Regression 3: untracked WebP variant stays local under $wpdb path' );
+$saw_in_query   = false;
+$saw_like_query = false;
+foreach ( $fake_wpdb->queries as $logged_sql ) {
+	if ( false !== strpos( $logged_sql, 'pm.meta_value IN (' ) ) {
+		$saw_in_query = true;
+	}
+	if ( false !== strpos( $logged_sql, 'pm.meta_value LIKE ' ) ) {
+		$saw_like_query = true;
+	}
+}
+pm_assert_true( $saw_in_query && $saw_like_query, 'Regression 3: $wpdb path executed both exact IN and fallback LIKE queries' );
+
 pm_remove_dir_recursive( $tmp_uploads_dir );
 
 echo "OK: {$pm_assertions} assertions passed\n";

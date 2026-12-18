@@ -376,6 +376,10 @@ final class Penalis_Media_URL_Rewriter {
 	/**
 	 * Resolve whether a relative YYYY/MM/... path from post_content is confirmed synced in R2.
 	 *
+	 * Evaluates exact `_wp_attached_file` matches first, then falls back to prefix `LIKE`
+	 * candidates if none of the exact candidates confirm the target path (e.g. WebP derivatives
+	 * alongside an unrelated attachment with the same stem).
+	 *
 	 * @param string $relative_path Normalized relative uploads path.
 	 * @return array{ok: bool, prefix: ?string}
 	 */
@@ -384,8 +388,22 @@ final class Penalis_Media_URL_Rewriter {
 			return $this->content_path_cache[ $relative_path ];
 		}
 
-		$candidate_ids = $this->find_candidate_attachment_ids_for_path( $relative_path );
-		foreach ( $candidate_ids as $att_id ) {
+		$lookup    = $this->build_content_lookup_candidates( $relative_path );
+		$exact_ids = $this->find_exact_content_attachment_ids( $lookup['exact'] );
+
+		foreach ( $exact_ids as $att_id ) {
+			$context = $this->resolve_attachment_rewrite_context( $att_id );
+			if ( null !== $context && $this->is_relative_path_synced_in_context( $relative_path, $context ) ) {
+				$this->content_path_cache[ $relative_path ] = array(
+					'ok'     => true,
+					'prefix' => $context['prefix'],
+				);
+				return $this->content_path_cache[ $relative_path ];
+			}
+		}
+
+		$fallback_ids = $this->find_fallback_content_attachment_ids( $lookup['like_prefix'], $relative_path, $exact_ids );
+		foreach ( $fallback_ids as $att_id ) {
 			$context = $this->resolve_attachment_rewrite_context( $att_id );
 			if ( null !== $context && $this->is_relative_path_synced_in_context( $relative_path, $context ) ) {
 				$this->content_path_cache[ $relative_path ] = array(
@@ -404,12 +422,12 @@ final class Penalis_Media_URL_Rewriter {
 	}
 
 	/**
-	 * Find candidate attachment IDs that could own the given relative uploads file path.
+	 * Build exact `_wp_attached_file` candidate paths and a base-stem `LIKE` prefix.
 	 *
-	 * @param string $relative_path Normalized relative uploads path (e.g. `2026/12/foto-300x200.jpg`).
-	 * @return int[]
+	 * @param string $relative_path Normalized relative uploads path (e.g. `2026/12/foto-300x200.webp`).
+	 * @return array{exact: string[], like_prefix: string}
 	 */
-	private function find_candidate_attachment_ids_for_path( string $relative_path ): array {
+	private function build_content_lookup_candidates( string $relative_path ): array {
 		$exact_candidates = array( $relative_path );
 		$like_prefix      = '';
 
@@ -435,7 +453,22 @@ final class Penalis_Media_URL_Rewriter {
 			}
 		}
 
-		$exact_candidates = array_values( array_unique( $exact_candidates ) );
+		return array(
+			'exact'       => array_values( array_unique( $exact_candidates ) ),
+			'like_prefix' => $like_prefix,
+		);
+	}
+
+	/**
+	 * Query attachment IDs matching exact candidate `_wp_attached_file` values.
+	 *
+	 * @param string[] $exact_candidates Exact candidate `_wp_attached_file` paths.
+	 * @return int[]
+	 */
+	private function find_exact_content_attachment_ids( array $exact_candidates ): array {
+		if ( empty( $exact_candidates ) ) {
+			return array();
+		}
 
 		global $wpdb;
 		if ( isset( $wpdb )
@@ -463,31 +496,10 @@ final class Penalis_Media_URL_Rewriter {
 
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above and cached per request in $content_path_cache.
 			$rows = $wpdb->get_col( $sql );
-			$ids  = is_array( $rows ) ? array_map( 'intval', $rows ) : array();
 
-			if ( empty( $ids ) && '' !== $like_prefix && method_exists( $wpdb, 'esc_like' ) ) {
-				$like_sql = $wpdb->prepare(
-					"SELECT DISTINCT pm.post_id
-					FROM {$wpdb->postmeta} AS pm
-					INNER JOIN {$wpdb->posts} AS p ON p.ID = pm.post_id
-					WHERE p.post_type = 'attachment'
-						AND pm.meta_key = %s
-						AND pm.meta_value LIKE %s
-					ORDER BY pm.post_id DESC
-					LIMIT 20",
-					'_wp_attached_file',
-					$wpdb->esc_like( $like_prefix ) . '%'
-				);
-
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared fallback for derivative extension or -e/-scaled filenames.
-				$like_rows = $wpdb->get_col( $like_sql );
-				$ids       = is_array( $like_rows ) ? array_map( 'intval', $like_rows ) : array();
-			}
-
-			return $ids;
+			return is_array( $rows ) ? array_map( 'intval', $rows ) : array();
 		}
 
-		// Standalone unit-test fallback when WordPress $wpdb is not loaded.
 		if ( ! empty( $GLOBALS['pm_test_post_meta'] ) && is_array( $GLOBALS['pm_test_post_meta'] ) ) {
 			$matched = array();
 			foreach ( $GLOBALS['pm_test_post_meta'] as $post_id => $meta_map ) {
@@ -497,21 +509,89 @@ final class Penalis_Media_URL_Rewriter {
 				$attached_file = isset( $meta_map['_wp_attached_file'] ) && is_string( $meta_map['_wp_attached_file'] )
 					? ltrim( str_replace( '\\', '/', $meta_map['_wp_attached_file'] ), '/' )
 					: '';
+				if ( '' !== $attached_file && in_array( $attached_file, $exact_candidates, true ) ) {
+					$matched[] = (int) $post_id;
+				}
+			}
+
+			rsort( $matched );
+			return $matched;
+		}
+
+		return array();
+	}
+
+	/**
+	 * Query fallback attachment IDs by `_wp_attached_file` stem prefix when exact candidates miss.
+	 *
+	 * @param string $like_prefix   Normalized `dir/stem` prefix for `LIKE` lookup.
+	 * @param string $relative_path Target relative path to check in standalone test metadata.
+	 * @param int[]  $excluded_ids  Attachment IDs already verified during the exact lookup pass.
+	 * @return int[]
+	 */
+	private function find_fallback_content_attachment_ids( string $like_prefix, string $relative_path, array $excluded_ids ): array {
+		$excluded_map = array_fill_keys( $excluded_ids, true );
+
+		global $wpdb;
+		if ( isset( $wpdb )
+			&& is_object( $wpdb )
+			&& method_exists( $wpdb, 'prepare' )
+			&& method_exists( $wpdb, 'get_col' )
+			&& method_exists( $wpdb, 'esc_like' )
+			&& ! empty( $wpdb->posts )
+			&& ! empty( $wpdb->postmeta ) ) {
+			if ( '' === $like_prefix ) {
+				return array();
+			}
+
+			$like_sql = $wpdb->prepare(
+				"SELECT DISTINCT pm.post_id
+				FROM {$wpdb->postmeta} AS pm
+				INNER JOIN {$wpdb->posts} AS p ON p.ID = pm.post_id
+				WHERE p.post_type = 'attachment'
+					AND pm.meta_key = %s
+					AND pm.meta_value LIKE %s
+				ORDER BY pm.post_id DESC
+				LIMIT 50",
+				'_wp_attached_file',
+				$wpdb->esc_like( $like_prefix ) . '%'
+			);
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared fallback for cross-extension derivatives (e.g. WebP sub-sizes) and cached per request in $content_path_cache.
+			$rows = $wpdb->get_col( $like_sql );
+			$ids  = is_array( $rows ) ? array_map( 'intval', $rows ) : array();
+
+			return array_values(
+				array_filter(
+					$ids,
+					static function ( int $id ) use ( $excluded_map ): bool {
+						return $id > 0 && ! isset( $excluded_map[ $id ] );
+					}
+				)
+			);
+		}
+
+		// Standalone unit-test fallback when WordPress $wpdb is not loaded.
+		if ( ! empty( $GLOBALS['pm_test_post_meta'] ) && is_array( $GLOBALS['pm_test_post_meta'] ) ) {
+			$matched = array();
+			foreach ( $GLOBALS['pm_test_post_meta'] as $post_id => $meta_map ) {
+				$att_id = (int) $post_id;
+				if ( isset( $excluded_map[ $att_id ] ) || ! is_array( $meta_map ) ) {
+					continue;
+				}
+				$attached_file = isset( $meta_map['_wp_attached_file'] ) && is_string( $meta_map['_wp_attached_file'] )
+					? ltrim( str_replace( '\\', '/', $meta_map['_wp_attached_file'] ), '/' )
+					: '';
 				$r2_data       = $meta_map[ Penalis_Media_Offloader::META_DATA ] ?? null;
 				$r2_status     = (string) ( $meta_map[ Penalis_Media_Offloader::META_STATUS ] ?? '' );
 
-				if ( '' !== $attached_file && in_array( $attached_file, $exact_candidates, true ) ) {
-					$matched[] = (int) $post_id;
-					continue;
-				}
-
 				if ( '' !== $like_prefix && '' !== $attached_file && 0 === strpos( $attached_file, $like_prefix ) ) {
-					$matched[] = (int) $post_id;
+					$matched[] = $att_id;
 					continue;
 				}
 
 				if ( is_array( $r2_data ) && in_array( $relative_path, Penalis_Media_Offloader::extract_synced_files( $r2_status, $r2_data ), true ) ) {
-					$matched[] = (int) $post_id;
+					$matched[] = $att_id;
 				}
 			}
 
