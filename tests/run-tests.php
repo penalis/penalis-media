@@ -1428,6 +1428,89 @@ foreach ( $fake_wpdb->queries as $logged_sql ) {
 }
 pm_assert_true( $saw_in_query && $saw_like_query, 'Regression 3: $wpdb path executed both exact IN and fallback LIKE queries' );
 
+// -----------------------------------------------------------------------------
+// 19. Regression: offload --force on pruned synced attachment preserves R2 availability
+// -----------------------------------------------------------------------------
+file_put_contents( $tmp_uploads_dir . '/2026/12/pruned-force.jpg', 'pruned-force-main' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/pruned-force-300x200.jpg', 'pruned-force-thumb' );
+update_post_meta( 118, '_wp_attached_file', '2026/12/pruned-force.jpg' );
+update_post_meta(
+	118,
+	'_wp_attachment_metadata',
+	array(
+		'file'  => '2026/12/pruned-force.jpg',
+		'sizes' => array( 'thumbnail' => array( 'file' => 'pruned-force-300x200.jpg' ) ),
+	)
+);
+$init_118 = $prune_offloader->offload_attachment( 118, null, false );
+pm_assert_same( true, $init_118['ok'], 'Regression 4 setup: initial offload succeeds and prunes local files' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/pruned-force.jpg' ), 'Regression 4 setup: main file pruned locally' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/pruned-force-300x200.jpg' ), 'Regression 4 setup: thumb file pruned locally' );
+
+// Force-offload on pruned attachment must not overwrite synced state into failed.
+$force_pruned = $prune_offloader->offload_attachment( 118, null, true );
+pm_assert_same( true, $force_pruned['ok'], 'Regression 4: forced offload on pruned synced attachment stays ok=true' );
+pm_assert_true( ! empty( $force_pruned['skipped'] ), 'Regression 4: forced offload skips already-synced pruned variants cleanly' );
+pm_assert_same( 'synced', get_post_meta( 118, Penalis_Media_Offloader::META_STATUS, true ), 'Regression 4: attachment 118 stays synced' );
+pm_assert_same(
+	'https://media.penalis.com/wp-content/uploads/2026/12/pruned-force.jpg',
+	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/pruned-force.jpg', 118 ),
+	'Regression 4: R2 URL remains intact after forced offload on pruned attachment'
+);
+
+// If only a local thumb is regenerated and fails PUT, the pruned main variant stays synced (not failed).
+file_put_contents( $tmp_uploads_dir . '/2026/12/pruned-force-300x200.jpg', 'thumb-v2' );
+$fake_client->fail_put_keys['wp-content/uploads/2026/12/pruned-force-300x200.jpg'] = true;
+$partial_force = $prune_offloader->offload_attachment( 118, null, true );
+pm_assert_same( false, $partial_force['ok'], 'Regression 4: fails when regenerated local thumb fails PUT' );
+$meta_118_partial = get_post_meta( 118, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_true( in_array( '2026/12/pruned-force.jpg', $meta_118_partial['synced_files'], true ), 'Regression 4: pruned main stays in synced_files' );
+pm_assert_same( array( '2026/12/pruned-force-300x200.jpg' ), $meta_118_partial['failed_files'], 'Regression 4: only regenerated local thumb recorded in failed_files' );
+pm_assert_same(
+	'https://media.penalis.com/wp-content/uploads/2026/12/pruned-force.jpg',
+	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/pruned-force.jpg', 118 ),
+	'Regression 4: pruned main URL remains on R2 while local thumb replacement is failed'
+);
+$fake_client->fail_put_keys = array();
+
+// -----------------------------------------------------------------------------
+// 20. Regression: mark-synced --verify-head refuses to clear pending failed uploads
+// -----------------------------------------------------------------------------
+file_put_contents( $tmp_uploads_dir . '/2026/12/mark-guard.jpg', 'v1-old' );
+update_post_meta( 119, '_wp_attached_file', '2026/12/mark-guard.jpg' );
+update_post_meta( 119, '_wp_attachment_metadata', array( 'file' => '2026/12/mark-guard.jpg' ) );
+$init_119 = $prune_offloader->offload_attachment( 119, null, false );
+pm_assert_same( true, $init_119['ok'], 'Regression 5 setup: v1-old uploaded to R2 and pruned' );
+pm_assert_same( 'v1-old', $fake_client->objects['wp-content/uploads/2026/12/mark-guard.jpg'], 'Regression 5 setup: R2 holds v1-old' );
+
+file_put_contents( $tmp_uploads_dir . '/2026/12/mark-guard.jpg', 'v2-new' );
+$fake_client->fail_put_keys['wp-content/uploads/2026/12/mark-guard.jpg'] = true;
+$fail_119 = $prune_offloader->offload_attachment( 119, null, true );
+pm_assert_same( false, $fail_119['ok'], 'Regression 5 setup: forced PUT of v2-new fails cleanly' );
+pm_assert_same( 'failed', get_post_meta( 119, Penalis_Media_Offloader::META_STATUS, true ), 'Regression 5 setup: status is failed' );
+
+// mark-synced --verify-head must reject clearing pending failed_files even though v1-old exists on HEAD.
+$fake_client->fail_put_keys = array();
+$mark_blocked = $prune_offloader->mark_attachment_synced( 119, true, false );
+pm_assert_same( false, $mark_blocked['ok'], 'Regression 5: mark_attachment_synced rejects attachment with pending failed_files' );
+pm_assert_same( 'pending_failed', $mark_blocked['status'], 'Regression 5: status reports pending_failed' );
+pm_assert_same( 'failed', get_post_meta( 119, Penalis_Media_Offloader::META_STATUS, true ), 'Regression 5: META_STATUS stays failed after blocked mark-synced' );
+$meta_119_after_mark = get_post_meta( 119, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( array( '2026/12/mark-guard.jpg' ), $meta_119_after_mark['failed_files'], 'Regression 5: failed_files preserved after blocked mark-synced' );
+
+// Subsequent prune-local --verify-head must skip and leave v2-new intact locally.
+$prune_blocked = $prune_offloader->prune_attachment_local( 119, true, false );
+pm_assert_same( 'skipped', $prune_blocked['status'], 'Regression 5: prune_attachment_local refuses to prune failed attachment' );
+pm_assert_same( 'v2-new', file_get_contents( $tmp_uploads_dir . '/2026/12/mark-guard.jpg' ), 'Regression 5: newer local file v2-new stays safe on disk' );
+pm_assert_same( 'v1-old', $fake_client->objects['wp-content/uploads/2026/12/mark-guard.jpg'], 'Regression 5: R2 still has v1-old until retry runs' );
+
+// Normal retry uploads v2-new and only then prunes local file.
+$retry_119 = $prune_offloader->offload_attachment( 119, null, false );
+pm_assert_same( true, $retry_119['ok'], 'Regression 5: retry uploads v2-new once R2 recovers' );
+pm_assert_same( 'synced', get_post_meta( 119, Penalis_Media_Offloader::META_STATUS, true ), 'Regression 5: attachment 119 transitions to synced' );
+pm_assert_same( 'v2-new', $fake_client->objects['wp-content/uploads/2026/12/mark-guard.jpg'], 'Regression 5: R2 updated to v2-new' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/mark-guard.jpg' ), 'Regression 5: v2-new pruned only after R2 upload succeeded' );
+
 pm_remove_dir_recursive( $tmp_uploads_dir );
 
 echo "OK: {$pm_assertions} assertions passed\n";

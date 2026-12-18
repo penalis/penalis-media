@@ -395,10 +395,20 @@ final class Penalis_Media_Offloader {
 			$key_to_rel    = array();
 			$local_paths   = array();
 			$missing_local = array();
+			$pruned_synced = array();
 
 			foreach ( $files_to_upload as $rel ) {
 				$local_path = $basedir . '/' . $rel;
 				$object_key = $this->config->object_key( $rel );
+
+				if ( '' !== $object_key
+					&& $same_target
+					&& in_array( $rel, $existing_synced, true )
+					&& ! in_array( $rel, $existing_failed, true )
+					&& ( ! is_file( $local_path ) || ! is_readable( $local_path ) ) ) {
+					$pruned_synced[] = $rel;
+					continue;
+				}
 
 				if ( '' === $object_key || ! is_file( $local_path ) || ! is_readable( $local_path ) ) {
 					$missing_local[] = $rel;
@@ -410,6 +420,22 @@ final class Penalis_Media_Offloader {
 				$items[]                   = array(
 					'key'  => $object_key,
 					'path' => $local_path,
+				);
+			}
+
+			if ( empty( $items )
+				&& empty( $missing_local )
+				&& ! empty( $pruned_synced )
+				&& 'synced' === $existing_status
+				&& empty( $existing_failed ) ) {
+				return array(
+					'ok'       => true,
+					'status'   => 'synced',
+					'uploaded' => array(),
+					'failed'   => array(),
+					'error'    => '',
+					'metadata' => $meta,
+					'skipped'  => true,
 				);
 			}
 
@@ -453,7 +479,7 @@ final class Penalis_Media_Offloader {
 				)
 			);
 
-			if ( ! empty( $remaining_failed ) || ( empty( $uploaded ) && ! empty( $files_to_upload ) ) || empty( $merged_synced ) ) {
+			if ( ! empty( $remaining_failed ) || ( empty( $uploaded ) && ! empty( $items ) ) || empty( $merged_synced ) ) {
 				if ( '' === $first_error ) {
 					$first_error = 'R2 upload failed.';
 				}
@@ -977,6 +1003,18 @@ final class Penalis_Media_Offloader {
 		$existing_raw    = get_post_meta( $attachment_id, self::META_DATA, true );
 		$existing_data   = is_array( $existing_raw ) ? $existing_raw : array();
 		$existing_synced = self::extract_synced_files( $existing_status, $existing_data );
+		$existing_failed = array();
+		if ( ! empty( $existing_data['failed_files'] ) && is_array( $existing_data['failed_files'] ) ) {
+			foreach ( $existing_data['failed_files'] as $raw_failed ) {
+				if ( is_string( $raw_failed ) ) {
+					$clean_failed = ltrim( str_replace( '\\', '/', trim( $raw_failed ) ), '/' );
+					if ( '' !== $clean_failed ) {
+						$existing_failed[] = $clean_failed;
+					}
+				}
+			}
+			$existing_failed = array_values( array_unique( $existing_failed ) );
+		}
 
 		if ( 'synced' === $existing_status
 			&& $this->config->matches_storage_target( $existing_data )
@@ -988,6 +1026,18 @@ final class Penalis_Media_Offloader {
 				'local_kept' => isset( $existing_data['local_kept'] ) ? (bool) $existing_data['local_kept'] : true,
 				'error'      => '',
 				'skipped'    => true,
+			);
+		}
+
+		if ( 'failed' === $existing_status
+			&& $this->config->matches_storage_target( $existing_data )
+			&& ! empty( $existing_failed ) ) {
+			return array(
+				'ok'         => false,
+				'status'     => 'pending_failed',
+				'files'      => $files,
+				'local_kept' => isset( $existing_data['local_kept'] ) ? (bool) $existing_data['local_kept'] : true,
+				'error'      => 'Attachment has pending failed uploads on this target; run `wp penalis-media offload --status=failed` instead of `mark-synced`.',
 			);
 		}
 
