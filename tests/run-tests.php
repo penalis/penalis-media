@@ -120,11 +120,30 @@ if ( ! function_exists( 'wp_schedule_single_event' ) ) {
 	}
 }
 
+if ( ! function_exists( 'esc_html' ) ) {
+	function esc_html( string $text ): string {
+		return htmlspecialchars( $text, ENT_QUOTES, 'UTF-8' );
+	}
+}
+
+if ( ! function_exists( 'esc_attr' ) ) {
+	function esc_attr( string $text ): string {
+		return htmlspecialchars( $text, ENT_QUOTES, 'UTF-8' );
+	}
+}
+
+if ( ! function_exists( 'esc_url' ) ) {
+	function esc_url( string $url ): string {
+		return $url;
+	}
+}
+
 require_once __DIR__ . '/../includes/class-config.php';
 require_once __DIR__ . '/../includes/class-storage-client.php';
 require_once __DIR__ . '/../includes/class-r2-client.php';
 require_once __DIR__ . '/../includes/class-offloader.php';
 require_once __DIR__ . '/../includes/class-url-rewriter.php';
+require_once __DIR__ . '/../includes/class-admin.php';
 
 $pm_assertions = 0;
 
@@ -759,6 +778,151 @@ $rewritten_html   = $content_rewriter->filter_content( $sample_html );
 pm_assert_true( false !== strpos( $rewritten_html, 'https://media.penalis.com/wp-content/uploads/2024/05/karya.jpg' ), 'filter_content rewrites YYYY/MM upload URL' );
 pm_assert_true( false !== strpos( $rewritten_html, 'https://media.penalis.com/wp-content/uploads/2024/05/karya-300x200.jpg 300w' ), 'filter_content rewrites srcset URLs in post_content' );
 pm_assert_true( false !== strpos( $rewritten_html, 'https://penalis.com/wp-content/uploads/penalis-avatars/a.jpg' ), 'filter_content leaves penalis-avatars untouched' );
+
+// -----------------------------------------------------------------------------
+// 9. Offloader migration helpers (mark_attachment_synced & prune_attachment_local)
+// -----------------------------------------------------------------------------
+file_put_contents( $tmp_uploads_dir . '/2026/12/legacy.jpg', 'legacy-bytes-12345678' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/legacy-300x200.jpg', 'legacy-thumb' );
+update_post_meta( 105, '_wp_attached_file', '2026/12/legacy.jpg' );
+update_post_meta(
+	105,
+	'_wp_attachment_metadata',
+	array(
+		'file'  => '2026/12/legacy.jpg',
+		'sizes' => array( 'thumbnail' => array( 'file' => 'legacy-300x200.jpg' ) ),
+	)
+);
+
+// HEAD verify fails before object exists in fake R2.
+$mark_missing = $offloader->mark_attachment_synced( 105, true, false );
+pm_assert_same( false, $mark_missing['ok'], 'mark_attachment_synced fails with verify_head when object missing in R2' );
+pm_assert_same( 'missing_in_r2', $mark_missing['status'], 'Returns missing_in_r2 status when object absent' );
+pm_assert_same( '', get_post_meta( 105, Penalis_Media_Offloader::META_STATUS, true ), 'Does not mark synced when verify_head fails' );
+
+// Seed objects into fake R2 as rclone would.
+$fake_client->objects['wp-content/uploads/2026/12/legacy.jpg']         = 'legacy-bytes-12345678';
+$fake_client->objects['wp-content/uploads/2026/12/legacy-300x200.jpg'] = 'legacy-thumb';
+
+$mark_dry = $offloader->mark_attachment_synced( 105, true, true );
+pm_assert_same( true, $mark_dry['ok'], 'mark_attachment_synced dry-run passes with verify_head when objects exist' );
+pm_assert_same( '', get_post_meta( 105, Penalis_Media_Offloader::META_STATUS, true ), 'mark_attachment_synced dry-run leaves postmeta untouched' );
+
+$mark_real = $offloader->mark_attachment_synced( 105, true, false );
+pm_assert_same( true, $mark_real['ok'], 'mark_attachment_synced marks attachment synced' );
+pm_assert_same( true, $mark_real['local_kept'], 'mark_attachment_synced detects local_kept=true' );
+pm_assert_same( 'synced', get_post_meta( 105, Penalis_Media_Offloader::META_STATUS, true ), 'META_STATUS updated to synced' );
+
+$mark_again = $offloader->mark_attachment_synced( 105, false, false );
+pm_assert_same( 'already_synced', $mark_again['status'], 'Skips already synced attachment' );
+pm_assert_same( true, ! empty( $mark_again['skipped'] ), 'Marks duplicate mark_attachment_synced as skipped' );
+
+// Prune local: dry-run counts files & bytes without deleting.
+$prune_dry = $offloader->prune_attachment_local( 105, true, true );
+pm_assert_same( true, $prune_dry['ok'], 'prune_attachment_local dry-run succeeds' );
+pm_assert_same( 2, $prune_dry['files_removed'], 'Dry-run reports 2 prunable files' );
+pm_assert_same( 33, $prune_dry['bytes_freed'], 'Dry-run reports exact bytes_freed (21 + 12)' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/legacy.jpg' ), 'Dry-run preserves local files' );
+
+// Prune local fails when verify_head finds missing R2 object.
+unset( $fake_client->objects['wp-content/uploads/2026/12/legacy-300x200.jpg'] );
+$prune_missing = $offloader->prune_attachment_local( 105, true, false );
+pm_assert_same( 'missing_in_r2', $prune_missing['status'], 'prune_attachment_local blocks pruning if R2 object missing on verify_head' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/legacy.jpg' ), 'Preserves local file when verify_head fails' );
+
+// Restore fake object and execute actual prune.
+$fake_client->objects['wp-content/uploads/2026/12/legacy-300x200.jpg'] = 'legacy-thumb';
+$prune_real = $offloader->prune_attachment_local( 105, true, false );
+pm_assert_same( true, $prune_real['ok'], 'prune_attachment_local succeeds' );
+pm_assert_same( 2, $prune_real['files_removed'], 'Removes both local files' );
+pm_assert_same( 33, $prune_real['bytes_freed'], 'Reports exact freed byte count' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/legacy.jpg' ), 'Removes primary local file' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/legacy-300x200.jpg' ), 'Removes thumbnail local file' );
+$meta_105_after = get_post_meta( 105, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( false, $meta_105_after['local_kept'], 'Updates local_kept=false after prune' );
+
+// Bucket mismatch blocks prune_attachment_local.
+$prune_mismatch = $other_bucket_offloader->prune_attachment_local( 101, false, false );
+pm_assert_same( true, ! empty( $prune_mismatch['skipped'] ), 'Skips prune when bucket mismatches' );
+
+// -----------------------------------------------------------------------------
+// 10. Penalis_Media_Admin: Media columns and status badges
+// -----------------------------------------------------------------------------
+$admin = new Penalis_Media_Admin( $keep_cfg, $fake_client, $offloader );
+$cols  = $admin->filter_media_columns( array( 'title' => 'File' ) );
+pm_assert_same( 'R2 Storage', $cols['penalis_media_r2'], 'Adds R2 Storage column to Media Library' );
+
+$badge_synced = Penalis_Media_Admin::format_status_badge( 'synced', array( 'bucket' => 'penalis-media', 'local_kept' => true ) );
+pm_assert_same( 'Synced', $badge_synced['label'], 'Badge label for synced+kept' );
+
+$badge_pruned = Penalis_Media_Admin::format_status_badge( 'synced', array( 'bucket' => 'penalis-media', 'local_kept' => false ) );
+pm_assert_same( 'Synced (pruned)', $badge_pruned['label'], 'Badge label for synced+pruned' );
+
+$badge_failed = Penalis_Media_Admin::format_status_badge( 'failed', array( 'last_error' => 'HTTP 503' ) );
+pm_assert_same( 'Failed', $badge_failed['label'], 'Badge label for failed' );
+pm_assert_same( 'HTTP 503', $badge_failed['tooltip'], 'Tooltip carries failure error' );
+
+$badge_local = Penalis_Media_Admin::format_status_badge( '', '' );
+pm_assert_same( 'Local', $badge_local['label'], 'Badge label for local-only' );
+
+ob_start();
+$admin->render_media_column( 'penalis_media_r2', 105 );
+$col_html = (string) ob_get_clean();
+pm_assert_true( false !== strpos( $col_html, 'Synced (pruned)' ), 'render_media_column prints badge HTML' );
+
+// -----------------------------------------------------------------------------
+// 11. Offloader: Single-shot batch during _wp_make_subsizes & delta-only edits
+// -----------------------------------------------------------------------------
+file_put_contents( $tmp_uploads_dir . '/2026/12/artikel.jpg', 'artikel-main' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/artikel-300x200.jpg', 'artikel-300' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/artikel-1024x683.jpg', 'artikel-1024' );
+update_post_meta( 106, '_wp_attached_file', '2026/12/artikel.jpg' );
+
+$calls_before_subsizes = $fake_client->put_calls;
+$prune_offloader->on_add_attachment( 106 );
+$prune_offloader->on_update_attachment_metadata( array( 'file' => '2026/12/artikel.jpg', 'sizes' => array() ), 106 );
+$prune_offloader->on_intermediate_sizes_advanced( array( 'thumbnail' => array(), 'large' => array() ), array(), 106 );
+$prune_offloader->on_update_attachment_metadata(
+	array(
+		'file'  => '2026/12/artikel.jpg',
+		'sizes' => array( 'thumbnail' => array( 'file' => 'artikel-300x200.jpg' ) ),
+	),
+	106
+);
+pm_assert_same( $calls_before_subsizes, $fake_client->put_calls, 'Defers uploads while _wp_make_subsizes loop is active' );
+pm_assert_same( '', get_post_meta( 106, Penalis_Media_Offloader::META_STATUS, true ), 'Status stays unset during intermediate subsize loop' );
+
+$final_meta_106 = array(
+	'file'  => '2026/12/artikel.jpg',
+	'sizes' => array(
+		'thumbnail' => array( 'file' => 'artikel-300x200.jpg' ),
+		'large'     => array( 'file' => 'artikel-1024x683.jpg' ),
+	),
+);
+$prune_offloader->on_generate_attachment_metadata( $final_meta_106, 106, 'create' );
+pm_assert_same( $calls_before_subsizes + 1, $fake_client->put_calls, 'Uploads all files in a single parallel batch at wp_generate_attachment_metadata' );
+pm_assert_same( 'synced', get_post_meta( 106, Penalis_Media_Offloader::META_STATUS, true ), 'Attachment 106 marked synced' );
+$meta_106_r2 = get_post_meta( 106, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( 1, $meta_106_r2['attempts'], 'Single upload records attempts=1 instead of subsize loop count' );
+pm_assert_same( false, $meta_106_r2['local_kept'], 'All 3 local files pruned after single batch upload' );
+
+// Simulate later Image Editor edit creating only a new cropped file after earlier files were pruned locally.
+file_put_contents( $tmp_uploads_dir . '/2026/12/artikel-e1797-300x200.jpg', 'edited-thumb' );
+$edited_meta_106 = array(
+	'file'  => '2026/12/artikel.jpg',
+	'sizes' => array(
+		'thumbnail' => array( 'file' => 'artikel-e1797-300x200.jpg' ),
+		'large'     => array( 'file' => 'artikel-1024x683.jpg' ),
+	),
+);
+$calls_before_delta = $fake_client->put_calls;
+$prune_offloader->on_update_attachment_metadata( $edited_meta_106, 106 );
+pm_assert_same( $calls_before_delta + 1, $fake_client->put_calls, 'Delta edit triggers 1 batch PUT for newly generated file only' );
+pm_assert_same( 'synced', get_post_meta( 106, Penalis_Media_Offloader::META_STATUS, true ), 'Attachment 106 stays synced after delta edit even with old files pruned' );
+pm_assert_same( 'edited-thumb', $fake_client->objects['wp-content/uploads/2026/12/artikel-e1797-300x200.jpg'], 'Newly edited file uploaded to fake R2' );
+$meta_106_delta = get_post_meta( 106, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_true( in_array( '2026/12/artikel-300x200.jpg', $meta_106_delta['files'], true ), 'Preserves previous R2 keys alongside edited key' );
+pm_assert_true( in_array( '2026/12/artikel-e1797-300x200.jpg', $meta_106_delta['files'], true ), 'Appends newly uploaded delta key to R2 metadata' );
 
 pm_remove_dir_recursive( $tmp_uploads_dir );
 

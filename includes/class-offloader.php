@@ -71,6 +71,14 @@ final class Penalis_Media_Offloader {
 	private array $active_ids = array();
 
 	/**
+	 * Tracks attachments mid-way through wp_create_image_subsizes() so intermediate
+	 * wp_update_attachment_metadata() calls defer until wp_generate_attachment_metadata.
+	 *
+	 * @var array<int, bool>
+	 */
+	private array $pending_generation = array();
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Penalis_Media_Config         $config Configuration instance.
@@ -125,6 +133,8 @@ final class Penalis_Media_Offloader {
 		add_action( self::CRON_HOOK, array( $this, 'retry_failed_batch' ) );
 
 		if ( $this->config->can_write() ) {
+			add_action( 'add_attachment', array( $this, 'on_add_attachment' ), 10, 1 );
+			add_filter( 'intermediate_image_sizes_advanced', array( $this, 'on_intermediate_sizes_advanced' ), 1, 3 );
 			add_filter( 'wp_generate_attachment_metadata', array( $this, 'on_generate_attachment_metadata' ), 99, 3 );
 			add_filter( 'wp_update_attachment_metadata', array( $this, 'on_update_attachment_metadata' ), 99, 2 );
 			add_action( 'delete_attachment', array( $this, 'on_delete_attachment' ), 10, 1 );
@@ -322,9 +332,10 @@ final class Penalis_Media_Offloader {
 				? array_values( array_filter( $existing_data['files'], 'is_string' ) )
 				: array();
 
+			$files_to_upload = $files;
 			if ( ! $force && 'synced' === $existing_status && $same_bucket ) {
-				$new_files = array_diff( $files, $existing_files );
-				if ( empty( $new_files ) ) {
+				$files_to_upload = array_values( array_diff( $files, $existing_files ) );
+				if ( empty( $files_to_upload ) ) {
 					return array(
 						'ok'       => true,
 						'status'   => 'synced',
@@ -339,14 +350,17 @@ final class Penalis_Media_Offloader {
 
 			$basedir = $this->resolve_uploads_basedir();
 			if ( '' === $basedir ) {
+				$recorded_files = $same_bucket
+					? array_values( array_unique( array_merge( $existing_files, $files ) ) )
+					: $files;
 				return $this->record_failure_state(
 					$attachment_id,
 					$meta,
-					$files,
+					$recorded_files,
 					$existing_status,
 					$existing_data,
 					array(),
-					$files,
+					$files_to_upload,
 					'WordPress uploads base directory is unavailable.'
 				);
 			}
@@ -358,7 +372,7 @@ final class Penalis_Media_Offloader {
 			$local_paths   = array();
 			$missing_local = array();
 
-			foreach ( $files as $rel ) {
+			foreach ( $files_to_upload as $rel ) {
 				$local_path = $basedir . '/' . $rel;
 				$object_key = $this->config->object_key( $rel );
 
@@ -400,6 +414,10 @@ final class Penalis_Media_Offloader {
 				}
 			}
 
+			$merged_files = $same_bucket
+				? array_values( array_unique( array_merge( $existing_files, $files ) ) )
+				: $files;
+
 			if ( ! empty( $failed ) || empty( $uploaded ) ) {
 				if ( '' === $first_error ) {
 					$first_error = 'R2 upload failed.';
@@ -407,7 +425,7 @@ final class Penalis_Media_Offloader {
 				return $this->record_failure_state(
 					$attachment_id,
 					$meta,
-					$files,
+					$merged_files,
 					$existing_status,
 					$existing_data,
 					$uploaded,
@@ -416,19 +434,18 @@ final class Penalis_Media_Offloader {
 				);
 			}
 
-			$merged_files = $same_bucket
-				? array_values( array_unique( array_merge( $existing_files, $files ) ) )
-				: $files;
-
-			$local_kept = true;
 			if ( $this->config->should_remove_local() ) {
-				$all_removed = true;
 				foreach ( $local_paths as $path ) {
-					if ( ! self::delete_local_file( $path ) ) {
-						$all_removed = false;
-					}
+					self::delete_local_file( $path );
 				}
-				$local_kept = ! $all_removed;
+			}
+
+			$local_kept = false;
+			foreach ( $merged_files as $rel ) {
+				if ( file_exists( $basedir . '/' . $rel ) ) {
+					$local_kept = true;
+					break;
+				}
 			}
 
 			$prev_attempts = $same_bucket ? (int) ( $existing_data['attempts'] ?? 0 ) : 0;
@@ -462,6 +479,38 @@ final class Penalis_Media_Offloader {
 	}
 
 	/**
+	 * Mark newly created attachments so intermediate sub-size metadata saves do not trigger per-size uploads.
+	 *
+	 * @param int|string $attachment_id Attachment ID.
+	 * @return void
+	 */
+	public function on_add_attachment( $attachment_id ): void {
+		$att_id = (int) $attachment_id;
+		if ( $att_id > 0 ) {
+			$this->pending_generation[ $att_id ] = true;
+		}
+	}
+
+	/**
+	 * Mark attachments entering wp_create_image_subsizes() / wp_generate_attachment_metadata().
+	 *
+	 * @param mixed      $new_sizes     Sizes to generate.
+	 * @param mixed      $image_meta    Current attachment metadata.
+	 * @param int|string $attachment_id Attachment ID.
+	 * @return mixed
+	 */
+	public function on_intermediate_sizes_advanced( $new_sizes, $image_meta = array(), $attachment_id = 0 ) {
+		unset( $image_meta );
+
+		$att_id = (int) $attachment_id;
+		if ( $att_id > 0 ) {
+			$this->pending_generation[ $att_id ] = true;
+		}
+
+		return $new_sizes;
+	}
+
+	/**
 	 * Handle initial attachment metadata generation right after upload.
 	 *
 	 * @param mixed  $metadata      Generated attachment metadata.
@@ -472,12 +521,15 @@ final class Penalis_Media_Offloader {
 	public function on_generate_attachment_metadata( $metadata, $attachment_id, $context = 'create' ) {
 		unset( $context );
 
+		$att_id = (int) $attachment_id;
+		unset( $this->pending_generation[ $att_id ] );
+
 		if ( ! is_array( $metadata ) ) {
 			return $metadata;
 		}
 
 		try {
-			$result = $this->offload_attachment( (int) $attachment_id, $metadata, false );
+			$result = $this->offload_attachment( $att_id, $metadata, false );
 			return is_array( $result['metadata'] ) ? $result['metadata'] : $metadata;
 		} catch ( \Throwable $e ) {
 			return $metadata;
@@ -496,8 +548,13 @@ final class Penalis_Media_Offloader {
 			return $metadata;
 		}
 
+		$att_id = (int) $attachment_id;
+		if ( ! empty( $this->pending_generation[ $att_id ] ) ) {
+			return $metadata;
+		}
+
 		try {
-			$result = $this->offload_attachment( (int) $attachment_id, $metadata, false );
+			$result = $this->offload_attachment( $att_id, $metadata, false );
 			return is_array( $result['metadata'] ) ? $result['metadata'] : $metadata;
 		} catch ( \Throwable $e ) {
 			return $metadata;
@@ -682,6 +739,349 @@ final class Penalis_Media_Offloader {
 		}
 
 		return $summary;
+	}
+
+	/**
+	 * Compute attachment offload counts for admin diagnostics and WP-CLI status.
+	 *
+	 * @return array{total: int, synced: int, failed: int, local_only: int}
+	 */
+	public function get_stats(): array {
+		global $wpdb;
+
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->posts ) || empty( $wpdb->postmeta ) ) {
+			return array(
+				'total'      => 0,
+				'synced'     => 0,
+				'failed'     => 0,
+				'local_only' => 0,
+			);
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Lightweight admin/CLI aggregate count.
+		$total = (int) $wpdb->get_var(
+			"SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = 'attachment' AND post_status NOT IN ('trash', 'auto-draft')"
+		);
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Lightweight admin/CLI aggregate count.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT pm.meta_value AS status, COUNT(DISTINCT p.ID) AS cnt
+				FROM {$wpdb->posts} p
+				INNER JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID AND pm.meta_key = %s
+				WHERE p.post_type = 'attachment' AND p.post_status NOT IN ('trash', 'auto-draft')
+				GROUP BY pm.meta_value",
+				self::META_STATUS
+			),
+			ARRAY_A
+		);
+
+		$synced = 0;
+		$failed = 0;
+		if ( is_array( $rows ) ) {
+			foreach ( $rows as $row ) {
+				$status = isset( $row['status'] ) ? (string) $row['status'] : '';
+				$count  = isset( $row['cnt'] ) ? (int) $row['cnt'] : 0;
+				if ( 'synced' === $status ) {
+					$synced = $count;
+				} elseif ( 'failed' === $status ) {
+					$failed = $count;
+				}
+			}
+		}
+
+		return array(
+			'total'      => $total,
+			'synced'     => $synced,
+			'failed'     => $failed,
+			'local_only' => max( 0, $total - $synced - $failed ),
+		);
+	}
+
+	/**
+	 * Mark an attachment as synced to R2 (used after bulk rclone migration).
+	 *
+	 * @param int  $attachment_id Attachment post ID.
+	 * @param bool $verify_head   Verify every object exists in R2 via HEAD before marking synced.
+	 * @param bool $dry_run       Simulate without modifying postmeta.
+	 * @return array{ok: bool, status: string, files: string[], local_kept: bool, error: string, skipped?: bool}
+	 */
+	public function mark_attachment_synced( int $attachment_id, bool $verify_head = false, bool $dry_run = false ): array {
+		if ( $attachment_id <= 0 ) {
+			return array(
+				'ok'         => false,
+				'status'     => 'skipped',
+				'files'      => array(),
+				'local_kept' => true,
+				'error'      => 'Invalid attachment ID.',
+				'skipped'    => true,
+			);
+		}
+
+		if ( '' === $this->config->bucket() ) {
+			return array(
+				'ok'         => false,
+				'status'     => 'error',
+				'files'      => array(),
+				'local_kept' => true,
+				'error'      => 'PENALIS_MEDIA_R2_BUCKET must be configured before marking attachments synced.',
+			);
+		}
+
+		$files = $this->collect_attachment_files( $attachment_id );
+		if ( empty( $files ) ) {
+			return array(
+				'ok'         => false,
+				'status'     => 'skipped',
+				'files'      => array(),
+				'local_kept' => true,
+				'error'      => 'No eligible attachment files found.',
+				'skipped'    => true,
+			);
+		}
+
+		$existing_status = (string) get_post_meta( $attachment_id, self::META_STATUS, true );
+		$existing_raw    = get_post_meta( $attachment_id, self::META_DATA, true );
+		$existing_data   = is_array( $existing_raw ) ? $existing_raw : array();
+		$existing_files  = isset( $existing_data['files'] ) && is_array( $existing_data['files'] )
+			? array_values( array_filter( $existing_data['files'], 'is_string' ) )
+			: array();
+
+		if ( 'synced' === $existing_status
+			&& (string) ( $existing_data['bucket'] ?? '' ) === $this->config->bucket()
+			&& empty( array_diff( $files, $existing_files ) ) ) {
+			return array(
+				'ok'         => true,
+				'status'     => 'already_synced',
+				'files'      => $files,
+				'local_kept' => isset( $existing_data['local_kept'] ) ? (bool) $existing_data['local_kept'] : true,
+				'error'      => '',
+				'skipped'    => true,
+			);
+		}
+
+		if ( $verify_head ) {
+			if ( ! $this->config->has_credentials() ) {
+				return array(
+					'ok'         => false,
+					'status'     => 'error',
+					'files'      => $files,
+					'local_kept' => true,
+					'error'      => 'R2 credentials are required for --verify-head.',
+				);
+			}
+
+			foreach ( $files as $rel ) {
+				$key  = $this->config->object_key( $rel );
+				$head = $this->client->head_object( $key );
+				if ( empty( $head['ok'] ) ) {
+					return array(
+						'ok'         => false,
+						'status'     => 'error',
+						'files'      => $files,
+						'local_kept' => true,
+						'error'      => (string) ( $head['error'] ?? 'R2 HEAD check failed.' ),
+					);
+				}
+				if ( empty( $head['exists'] ) ) {
+					return array(
+						'ok'         => false,
+						'status'     => 'missing_in_r2',
+						'files'      => $files,
+						'local_kept' => true,
+						'error'      => sprintf( 'Object missing in R2: %s', $key ),
+					);
+				}
+			}
+		}
+
+		$basedir    = $this->resolve_uploads_basedir();
+		$local_kept = true;
+		if ( '' !== $basedir ) {
+			$local_kept = false;
+			foreach ( $files as $rel ) {
+				if ( file_exists( $basedir . '/' . $rel ) ) {
+					$local_kept = true;
+					break;
+				}
+			}
+		}
+
+		if ( ! $dry_run ) {
+			update_post_meta( $attachment_id, self::META_STATUS, 'synced' );
+			update_post_meta(
+				$attachment_id,
+				self::META_DATA,
+				array(
+					'bucket'     => $this->config->bucket(),
+					'prefix'     => $this->config->prefix(),
+					'files'      => $files,
+					'local_kept' => $local_kept,
+					'synced_at'  => gmdate( 'c' ),
+					'last_error' => '',
+					'attempts'   => 1,
+				)
+			);
+		}
+
+		return array(
+			'ok'         => true,
+			'status'     => 'synced',
+			'files'      => $files,
+			'local_kept' => $local_kept,
+			'error'      => '',
+		);
+	}
+
+	/**
+	 * Delete local copies of an already-synced attachment to reclaim VPS disk space.
+	 *
+	 * Never touches excluded local-only folders (`penalis-avatars/`, `rank-math/`)
+	 * or attachments synced to a different bucket.
+	 *
+	 * @param int  $attachment_id Attachment post ID.
+	 * @param bool $verify_head   Verify every object exists in R2 via HEAD before deleting local files.
+	 * @param bool $dry_run       Count removable files and bytes without deleting.
+	 * @return array{ok: bool, status: string, files_removed: int, bytes_freed: int, error: string, skipped?: bool}
+	 */
+	public function prune_attachment_local( int $attachment_id, bool $verify_head = false, bool $dry_run = false ): array {
+		if ( $attachment_id <= 0 ) {
+			return array(
+				'ok'            => false,
+				'status'        => 'skipped',
+				'files_removed' => 0,
+				'bytes_freed'   => 0,
+				'error'         => 'Invalid attachment ID.',
+				'skipped'       => true,
+			);
+		}
+
+		$status = (string) get_post_meta( $attachment_id, self::META_STATUS, true );
+		$data   = get_post_meta( $attachment_id, self::META_DATA, true );
+
+		if ( 'synced' !== $status || ! is_array( $data ) || empty( $data['files'] ) || ! is_array( $data['files'] ) ) {
+			return array(
+				'ok'            => false,
+				'status'        => 'skipped',
+				'files_removed' => 0,
+				'bytes_freed'   => 0,
+				'error'         => 'Attachment is not synced to R2.',
+				'skipped'       => true,
+			);
+		}
+
+		if ( (string) ( $data['bucket'] ?? '' ) !== $this->config->bucket() ) {
+			return array(
+				'ok'            => false,
+				'status'        => 'skipped',
+				'files_removed' => 0,
+				'bytes_freed'   => 0,
+				'error'         => 'Attachment bucket does not match configured bucket.',
+				'skipped'       => true,
+			);
+		}
+
+		$basedir = $this->resolve_uploads_basedir();
+		if ( '' === $basedir ) {
+			return array(
+				'ok'            => false,
+				'status'        => 'error',
+				'files_removed' => 0,
+				'bytes_freed'   => 0,
+				'error'         => 'WordPress uploads base directory is unavailable.',
+			);
+		}
+
+		$valid_files = array();
+		foreach ( $data['files'] as $raw_rel ) {
+			if ( ! is_string( $raw_rel ) ) {
+				continue;
+			}
+			$rel = ltrim( str_replace( '\\', '/', trim( $raw_rel ) ), '/' );
+			if ( '' === $rel || self::is_excluded_relative_path( $rel ) || '' === $this->config->object_key( $rel ) ) {
+				continue;
+			}
+			$valid_files[] = $rel;
+		}
+
+		if ( empty( $valid_files ) ) {
+			return array(
+				'ok'            => false,
+				'status'        => 'skipped',
+				'files_removed' => 0,
+				'bytes_freed'   => 0,
+				'error'         => 'No prunable attachment files recorded.',
+				'skipped'       => true,
+			);
+		}
+
+		if ( $verify_head ) {
+			if ( ! $this->config->has_credentials() ) {
+				return array(
+					'ok'            => false,
+					'status'        => 'error',
+					'files_removed' => 0,
+					'bytes_freed'   => 0,
+					'error'         => 'R2 credentials are required for --verify-head.',
+				);
+			}
+
+			foreach ( $valid_files as $rel ) {
+				$key  = $this->config->object_key( $rel );
+				$head = $this->client->head_object( $key );
+				if ( empty( $head['ok'] ) || empty( $head['exists'] ) ) {
+					return array(
+						'ok'            => false,
+						'status'        => 'missing_in_r2',
+						'files_removed' => 0,
+						'bytes_freed'   => 0,
+						'error'         => ! empty( $head['error'] )
+							? (string) $head['error']
+							: sprintf( 'Object missing in R2: %s', $key ),
+					);
+				}
+			}
+		}
+
+		$files_removed = 0;
+		$bytes_freed   = 0;
+		$all_removed   = true;
+
+		foreach ( $valid_files as $rel ) {
+			$local_path = $basedir . '/' . $rel;
+			if ( ! is_file( $local_path ) ) {
+				continue;
+			}
+
+			$size  = filesize( $local_path );
+			$bytes = false !== $size ? (int) $size : 0;
+
+			if ( $dry_run ) {
+				++$files_removed;
+				$bytes_freed += $bytes;
+				continue;
+			}
+
+			if ( self::delete_local_file( $local_path ) ) {
+				++$files_removed;
+				$bytes_freed += $bytes;
+			} else {
+				$all_removed = false;
+			}
+		}
+
+		if ( ! $dry_run && $all_removed ) {
+			$data['local_kept'] = false;
+			update_post_meta( $attachment_id, self::META_DATA, $data );
+		}
+
+		return array(
+			'ok'            => true,
+			'status'        => $files_removed > 0 ? 'pruned' : 'already_pruned',
+			'files_removed' => $files_removed,
+			'bytes_freed'   => $bytes_freed,
+			'error'         => '',
+		);
 	}
 
 	/**
