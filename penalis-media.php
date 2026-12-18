@@ -3,7 +3,7 @@
  * Plugin Name:       Penalis Media
  * Plugin URI:        https://github.com/penalis/penalis-media
  * Description:       Lightweight Cloudflare R2 media offload and URL rewriting plugin for Penalis.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Requires at least: 6.4
  * Requires PHP:      8.2
  * Author:            Penalis
@@ -33,7 +33,7 @@ if ( version_compare( PHP_VERSION, '8.2', '<' ) ) {
 	return;
 }
 
-define( 'PENALIS_MEDIA_VERSION', '1.0.0' );
+define( 'PENALIS_MEDIA_VERSION', '1.0.1' );
 define( 'PENALIS_MEDIA_FILE', __FILE__ );
 define( 'PENALIS_MEDIA_DIR', plugin_dir_path( __FILE__ ) );
 define( 'PENALIS_MEDIA_URL', plugin_dir_url( __FILE__ ) );
