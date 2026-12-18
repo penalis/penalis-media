@@ -327,15 +327,18 @@ final class Penalis_Media_Offloader {
 			$existing_status = (string) get_post_meta( $attachment_id, self::META_STATUS, true );
 			$existing_raw    = get_post_meta( $attachment_id, self::META_DATA, true );
 			$existing_data   = is_array( $existing_raw ) ? $existing_raw : array();
-			$same_bucket     = (string) ( $existing_data['bucket'] ?? '' ) === $this->config->bucket();
+			$same_target     = $this->config->matches_storage_target( $existing_data );
 			$existing_files  = isset( $existing_data['files'] ) && is_array( $existing_data['files'] )
 				? array_values( array_filter( $existing_data['files'], 'is_string' ) )
 				: array();
+			$existing_synced = $same_target
+				? self::extract_synced_files( $existing_status, $existing_data )
+				: array();
 
 			$files_to_upload = $files;
-			if ( ! $force && 'synced' === $existing_status && $same_bucket ) {
-				$files_to_upload = array_values( array_diff( $files, $existing_files ) );
-				if ( empty( $files_to_upload ) ) {
+			if ( ! $force && $same_target && ! empty( $existing_synced ) ) {
+				$files_to_upload = array_values( array_diff( $files, $existing_synced ) );
+				if ( empty( $files_to_upload ) && 'synced' === $existing_status ) {
 					return array(
 						'ok'       => true,
 						'status'   => 'synced',
@@ -350,7 +353,7 @@ final class Penalis_Media_Offloader {
 
 			$basedir = $this->resolve_uploads_basedir();
 			if ( '' === $basedir ) {
-				$recorded_files = $same_bucket
+				$recorded_files = $same_target
 					? array_values( array_unique( array_merge( $existing_files, $files ) ) )
 					: $files;
 				return $this->record_failure_state(
@@ -359,7 +362,7 @@ final class Penalis_Media_Offloader {
 					$recorded_files,
 					$existing_status,
 					$existing_data,
-					array(),
+					$existing_synced,
 					$files_to_upload,
 					'WordPress uploads base directory is unavailable.'
 				);
@@ -414,11 +417,14 @@ final class Penalis_Media_Offloader {
 				}
 			}
 
-			$merged_files = $same_bucket
+			$merged_files  = $same_target
 				? array_values( array_unique( array_merge( $existing_files, $files ) ) )
 				: $files;
+			$merged_synced = $same_target
+				? array_values( array_unique( array_merge( $existing_synced, $uploaded ) ) )
+				: $uploaded;
 
-			if ( ! empty( $failed ) || empty( $uploaded ) ) {
+			if ( ! empty( $failed ) || ( empty( $uploaded ) && ! empty( $files_to_upload ) ) || empty( $merged_synced ) ) {
 				if ( '' === $first_error ) {
 					$first_error = 'R2 upload failed.';
 				}
@@ -428,15 +434,21 @@ final class Penalis_Media_Offloader {
 					$merged_files,
 					$existing_status,
 					$existing_data,
-					$uploaded,
+					$merged_synced,
 					$failed,
 					$first_error
 				);
 			}
 
 			if ( $this->config->should_remove_local() ) {
-				foreach ( $local_paths as $path ) {
-					self::delete_local_file( $path );
+				foreach ( $merged_synced as $rel ) {
+					if ( self::is_excluded_relative_path( $rel ) || '' === $this->config->object_key( $rel ) ) {
+						continue;
+					}
+					$path = $basedir . '/' . $rel;
+					if ( is_file( $path ) ) {
+						self::delete_local_file( $path );
+					}
 				}
 			}
 
@@ -448,20 +460,22 @@ final class Penalis_Media_Offloader {
 				}
 			}
 
-			$prev_attempts = $same_bucket ? (int) ( $existing_data['attempts'] ?? 0 ) : 0;
+			$prev_attempts = $same_target ? (int) ( $existing_data['attempts'] ?? 0 ) : 0;
 
 			update_post_meta( $attachment_id, self::META_STATUS, 'synced' );
 			update_post_meta(
 				$attachment_id,
 				self::META_DATA,
 				array(
-					'bucket'     => $this->config->bucket(),
-					'prefix'     => $this->config->prefix(),
-					'files'      => $merged_files,
-					'local_kept' => $local_kept,
-					'synced_at'  => gmdate( 'c' ),
-					'last_error' => '',
-					'attempts'   => $prev_attempts + 1,
+					'bucket'       => $this->config->bucket(),
+					'prefix'       => $this->config->prefix(),
+					'files'        => $merged_files,
+					'synced_files' => $merged_synced,
+					'failed_files' => array(),
+					'local_kept'   => $local_kept,
+					'synced_at'    => gmdate( 'c' ),
+					'last_error'   => '',
+					'attempts'     => $prev_attempts + 1,
 				)
 			);
 
@@ -626,12 +640,9 @@ final class Penalis_Media_Offloader {
 			return $filepath;
 		}
 
-		if ( 'synced' !== (string) get_post_meta( $att_id, self::META_STATUS, true ) ) {
-			return $filepath;
-		}
-
-		$data = get_post_meta( $att_id, self::META_DATA, true );
-		if ( ! is_array( $data ) || (string) ( $data['bucket'] ?? '' ) !== $this->config->bucket() ) {
+		$status = (string) get_post_meta( $att_id, self::META_STATUS, true );
+		$data   = get_post_meta( $att_id, self::META_DATA, true );
+		if ( ! is_array( $data ) || ! $this->config->matches_bucket_for_read( $data ) ) {
 			return $filepath;
 		}
 
@@ -640,7 +651,13 @@ final class Penalis_Media_Offloader {
 			return $filepath;
 		}
 
-		$object_key = $this->config->object_key( $relative_path );
+		$synced_files = self::extract_synced_files( $status, $data );
+		if ( ! in_array( $relative_path, $synced_files, true ) ) {
+			return $filepath;
+		}
+
+		$prefix_override = array_key_exists( 'prefix', $data ) ? (string) $data['prefix'] : null;
+		$object_key      = $this->config->object_key( $relative_path, $prefix_override );
 		if ( '' === $object_key ) {
 			return $filepath;
 		}
@@ -668,17 +685,149 @@ final class Penalis_Media_Offloader {
 			'failed'    => 0,
 		);
 
-		if ( ! $this->config->can_write() || ! function_exists( 'get_posts' ) ) {
+		if ( ! $this->config->can_write() ) {
 			return $summary;
 		}
 
 		$batch_limit    = max( 1, $limit );
+		$chunk_size     = min( 100, max( 30, $batch_limit * 3 ) );
+		$now            = time();
+		$has_more_retry = false;
+		$last_id        = 0;
+		$offset         = 0;
+		$seen_ids       = array();
+
+		while ( $summary['processed'] < $batch_limit ) {
+			$chunk_ids = $this->fetch_failed_attachment_ids_chunk( $last_id, $offset, $chunk_size );
+			if ( empty( $chunk_ids ) ) {
+				break;
+			}
+
+			$new_in_chunk       = 0;
+			$succeeded_in_chunk = 0;
+
+			foreach ( $chunk_ids as $raw_id ) {
+				$att_id = (int) $raw_id;
+				if ( $att_id <= 0 ) {
+					continue;
+				}
+				if ( $att_id > $last_id ) {
+					$last_id = $att_id;
+				}
+				if ( isset( $seen_ids[ $att_id ] ) ) {
+					continue;
+				}
+				$seen_ids[ $att_id ] = true;
+				++$new_in_chunk;
+
+				$data = get_post_meta( $att_id, self::META_DATA, true );
+				$data = is_array( $data ) ? $data : array();
+
+				$attempts      = (int) ( $data['attempts'] ?? 0 );
+				$next_retry_at = (int) ( $data['next_retry_at'] ?? 0 );
+
+				if ( $attempts >= self::MAX_RETRY_ATTEMPTS ) {
+					continue;
+				}
+
+				if ( $summary['processed'] >= $batch_limit ) {
+					$has_more_retry = true;
+					break 2;
+				}
+
+				if ( $next_retry_at > $now ) {
+					$has_more_retry = true;
+					continue;
+				}
+
+				$res = $this->offload_attachment( $att_id, null, false );
+				++$summary['processed'];
+
+				if ( ! empty( $res['ok'] ) ) {
+					++$summary['synced'];
+					++$succeeded_in_chunk;
+				} else {
+					++$summary['failed'];
+					$has_more_retry = true;
+				}
+			}
+
+			if ( 0 === $new_in_chunk || count( $chunk_ids ) < $chunk_size ) {
+				break;
+			}
+
+			$offset += max( 0, count( $chunk_ids ) - $succeeded_in_chunk );
+
+			if ( $summary['processed'] >= $batch_limit ) {
+				$has_more_retry = true;
+				break;
+			}
+		}
+
+		if ( $has_more_retry && function_exists( 'wp_next_scheduled' ) && function_exists( 'wp_schedule_single_event' ) ) {
+			if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
+				wp_schedule_single_event( $now + 900, self::CRON_HOOK );
+			}
+		}
+
+		return $summary;
+	}
+
+	/**
+	 * Fetch a paginated chunk of failed attachment IDs ordered by ID ascending.
+	 *
+	 * Prefers keyset pagination (`ID > $after_id`) via `$wpdb` so attachments whose status flips
+	 * to `synced` mid-scan never shift subsequent offsets, with an offset fallback when `$wpdb`
+	 * is unavailable (e.g. standalone unit tests).
+	 *
+	 * @param int $after_id   Minimum exclusive attachment ID for keyset scan.
+	 * @param int $offset     Fallback offset when `$wpdb` is unavailable.
+	 * @param int $chunk_size Maximum rows to fetch in this chunk.
+	 * @return int[]
+	 */
+	private function fetch_failed_attachment_ids_chunk( int $after_id, int $offset, int $chunk_size ): array {
+		global $wpdb;
+
+		if ( isset( $wpdb )
+			&& is_object( $wpdb )
+			&& method_exists( $wpdb, 'prepare' )
+			&& method_exists( $wpdb, 'get_col' )
+			&& ! empty( $wpdb->posts )
+			&& ! empty( $wpdb->postmeta ) ) {
+			$sql = $wpdb->prepare(
+				"SELECT DISTINCT p.ID
+				FROM {$wpdb->posts} AS p
+				INNER JOIN {$wpdb->postmeta} AS pm
+					ON pm.post_id = p.ID
+					AND pm.meta_key = %s
+					AND pm.meta_value = 'failed'
+				WHERE p.post_type = 'attachment'
+					AND p.post_status = 'inherit'
+					AND p.ID > %d
+				ORDER BY p.ID ASC
+				LIMIT %d",
+				self::META_STATUS,
+				$after_id,
+				$chunk_size
+			);
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Prepared above; keyset-paginated retry scan over failed R2 attachments.
+			$rows = $wpdb->get_col( $sql );
+
+			return is_array( $rows ) ? array_map( 'intval', $rows ) : array();
+		}
+
+		if ( ! function_exists( 'get_posts' ) ) {
+			return array();
+		}
+
 		$attachment_ids = get_posts(
 			array(
 				'post_type'      => 'attachment',
 				'post_status'    => 'inherit',
 				'fields'         => 'ids',
-				'posts_per_page' => $batch_limit * 3,
+				'posts_per_page' => $chunk_size,
+				'offset'         => max( 0, $offset ),
 				'no_found_rows'  => true,
 				'orderby'        => 'ID',
 				'order'          => 'ASC',
@@ -692,53 +841,7 @@ final class Penalis_Media_Offloader {
 			)
 		);
 
-		if ( ! is_array( $attachment_ids ) || empty( $attachment_ids ) ) {
-			return $summary;
-		}
-
-		$now            = time();
-		$has_more_retry = false;
-
-		foreach ( $attachment_ids as $raw_id ) {
-			$att_id = (int) $raw_id;
-			$data   = get_post_meta( $att_id, self::META_DATA, true );
-			$data   = is_array( $data ) ? $data : array();
-
-			$attempts      = (int) ( $data['attempts'] ?? 0 );
-			$next_retry_at = (int) ( $data['next_retry_at'] ?? 0 );
-
-			if ( $attempts >= self::MAX_RETRY_ATTEMPTS ) {
-				continue;
-			}
-
-			if ( $summary['processed'] >= $batch_limit ) {
-				$has_more_retry = true;
-				break;
-			}
-
-			if ( $next_retry_at > $now ) {
-				$has_more_retry = true;
-				continue;
-			}
-
-			$res = $this->offload_attachment( $att_id, null, true );
-			++$summary['processed'];
-
-			if ( ! empty( $res['ok'] ) ) {
-				++$summary['synced'];
-			} else {
-				++$summary['failed'];
-				$has_more_retry = true;
-			}
-		}
-
-		if ( $has_more_retry && function_exists( 'wp_next_scheduled' ) && function_exists( 'wp_schedule_single_event' ) ) {
-			if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
-				wp_schedule_single_event( $now + 900, self::CRON_HOOK );
-			}
-		}
-
-		return $summary;
+		return is_array( $attachment_ids ) ? array_map( 'intval', $attachment_ids ) : array();
 	}
 
 	/**
@@ -843,13 +946,11 @@ final class Penalis_Media_Offloader {
 		$existing_status = (string) get_post_meta( $attachment_id, self::META_STATUS, true );
 		$existing_raw    = get_post_meta( $attachment_id, self::META_DATA, true );
 		$existing_data   = is_array( $existing_raw ) ? $existing_raw : array();
-		$existing_files  = isset( $existing_data['files'] ) && is_array( $existing_data['files'] )
-			? array_values( array_filter( $existing_data['files'], 'is_string' ) )
-			: array();
+		$existing_synced = self::extract_synced_files( $existing_status, $existing_data );
 
 		if ( 'synced' === $existing_status
-			&& (string) ( $existing_data['bucket'] ?? '' ) === $this->config->bucket()
-			&& empty( array_diff( $files, $existing_files ) ) ) {
+			&& $this->config->matches_storage_target( $existing_data )
+			&& empty( array_diff( $files, $existing_synced ) ) ) {
 			return array(
 				'ok'         => true,
 				'status'     => 'already_synced',
@@ -913,13 +1014,15 @@ final class Penalis_Media_Offloader {
 				$attachment_id,
 				self::META_DATA,
 				array(
-					'bucket'     => $this->config->bucket(),
-					'prefix'     => $this->config->prefix(),
-					'files'      => $files,
-					'local_kept' => $local_kept,
-					'synced_at'  => gmdate( 'c' ),
-					'last_error' => '',
-					'attempts'   => 1,
+					'bucket'       => $this->config->bucket(),
+					'prefix'       => $this->config->prefix(),
+					'files'        => $files,
+					'synced_files' => $files,
+					'failed_files' => array(),
+					'local_kept'   => $local_kept,
+					'synced_at'    => gmdate( 'c' ),
+					'last_error'   => '',
+					'attempts'     => 1,
 				)
 			);
 		}
@@ -970,13 +1073,13 @@ final class Penalis_Media_Offloader {
 			);
 		}
 
-		if ( (string) ( $data['bucket'] ?? '' ) !== $this->config->bucket() ) {
+		if ( ! $this->config->matches_storage_target( $data ) ) {
 			return array(
 				'ok'            => false,
 				'status'        => 'skipped',
 				'files_removed' => 0,
 				'bytes_freed'   => 0,
-				'error'         => 'Attachment bucket does not match configured bucket.',
+				'error'         => 'Attachment storage target does not match configured bucket and prefix.',
 				'skipped'       => true,
 			);
 		}
@@ -993,7 +1096,7 @@ final class Penalis_Media_Offloader {
 		}
 
 		$valid_files = array();
-		foreach ( $data['files'] as $raw_rel ) {
+		foreach ( self::extract_synced_files( $status, $data ) as $raw_rel ) {
 			if ( ! is_string( $raw_rel ) ) {
 				continue;
 			}
@@ -1085,6 +1188,46 @@ final class Penalis_Media_Offloader {
 	}
 
 	/**
+	 * Extract normalized relative paths confirmed present in R2 from attachment metadata.
+	 *
+	 * Preserves backward compatibility with v1.0.0 metadata that recorded `files` without
+	 * an explicit `synced_files` key while `status === 'synced'`.
+	 *
+	 * @param string $status    Current `_penalis_media_r2_status` value.
+	 * @param mixed  $meta_data Current `_penalis_media_r2` value.
+	 * @return string[]
+	 */
+	public static function extract_synced_files( string $status, $meta_data ): array {
+		if ( ! is_array( $meta_data ) ) {
+			return array();
+		}
+
+		$raw_list = null;
+		if ( isset( $meta_data['synced_files'] ) && is_array( $meta_data['synced_files'] ) ) {
+			$raw_list = $meta_data['synced_files'];
+		} elseif ( 'synced' === $status && isset( $meta_data['files'] ) && is_array( $meta_data['files'] ) ) {
+			$raw_list = $meta_data['files'];
+		}
+
+		if ( null === $raw_list ) {
+			return array();
+		}
+
+		$normalized = array();
+		foreach ( $raw_list as $rel ) {
+			if ( ! is_string( $rel ) ) {
+				continue;
+			}
+			$clean = ltrim( str_replace( '\\', '/', trim( $rel ) ), '/' );
+			if ( '' !== $clean ) {
+				$normalized[] = $clean;
+			}
+		}
+
+		return array_values( array_unique( $normalized ) );
+	}
+
+	/**
 	 * Persist failed offload state while keeping all local files intact.
 	 *
 	 * @param int                  $attachment_id   Attachment ID.
@@ -1092,7 +1235,7 @@ final class Penalis_Media_Offloader {
 	 * @param string[]             $files           Attachment relative paths.
 	 * @param string               $existing_status Previous offload status.
 	 * @param array<string, mixed> $existing_data   Previous offload metadata.
-	 * @param string[]             $uploaded        Relative paths that succeeded before abort.
+	 * @param string[]             $synced_files    Relative paths confirmed present in R2.
 	 * @param string[]             $failed          Relative paths that failed.
 	 * @param string               $error           Error summary.
 	 * @return array{ok: bool, status: string, uploaded: string[], failed: string[], error: string, metadata: array<string, mixed>}
@@ -1103,16 +1246,18 @@ final class Penalis_Media_Offloader {
 		array $files,
 		string $existing_status,
 		array $existing_data,
-		array $uploaded,
+		array $synced_files,
 		array $failed,
 		string $error
 	): array {
-		$same_bucket = (string) ( $existing_data['bucket'] ?? '' ) === $this->config->bucket();
-		$attempts    = ( 'failed' === $existing_status && $same_bucket )
+		$same_target = $this->config->matches_storage_target( $existing_data );
+		$attempts    = ( 'failed' === $existing_status && $same_target )
 			? (int) ( $existing_data['attempts'] ?? 0 ) + 1
 			: 1;
 
 		$next_retry_at = time() + self::retry_delay_seconds( $attempts );
+		$synced_clean  = array_values( array_unique( array_filter( $synced_files, 'is_string' ) ) );
+		$failed_clean  = array_values( array_diff( array_unique( array_filter( $failed, 'is_string' ) ), $synced_clean ) );
 
 		update_post_meta( $attachment_id, self::META_STATUS, 'failed' );
 		update_post_meta(
@@ -1122,8 +1267,10 @@ final class Penalis_Media_Offloader {
 				'bucket'        => $this->config->bucket(),
 				'prefix'        => $this->config->prefix(),
 				'files'         => $files,
+				'synced_files'  => $synced_clean,
+				'failed_files'  => $failed_clean,
 				'local_kept'    => true,
-				'synced_at'     => $same_bucket ? (string) ( $existing_data['synced_at'] ?? '' ) : '',
+				'synced_at'     => $same_target ? (string) ( $existing_data['synced_at'] ?? '' ) : '',
 				'last_error'    => $error,
 				'attempts'      => $attempts,
 				'next_retry_at' => $next_retry_at,
@@ -1139,8 +1286,8 @@ final class Penalis_Media_Offloader {
 		return array(
 			'ok'       => false,
 			'status'   => 'failed',
-			'uploaded' => $uploaded,
-			'failed'   => $failed,
+			'uploaded' => $synced_clean,
+			'failed'   => $failed_clean,
 			'error'    => $error,
 			'metadata' => $meta,
 		);

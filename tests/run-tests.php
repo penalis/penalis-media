@@ -102,8 +102,12 @@ if ( ! function_exists( 'get_posts' ) ) {
 			}
 		}
 		sort( $ids );
-		$limit = isset( $args['posts_per_page'] ) ? (int) $args['posts_per_page'] : 10;
-		return array_slice( $ids, 0, max( 1, $limit ) );
+		$limit  = isset( $args['posts_per_page'] ) ? (int) $args['posts_per_page'] : 10;
+		$offset = isset( $args['offset'] ) ? max( 0, (int) $args['offset'] ) : 0;
+		if ( $offset <= 0 && ! empty( $args['paged'] ) && (int) $args['paged'] > 1 ) {
+			$offset = ( (int) $args['paged'] - 1 ) * max( 1, $limit );
+		}
+		return array_slice( $ids, $offset, max( 1, $limit ) );
 	}
 }
 
@@ -697,9 +701,22 @@ pm_assert_same(
 	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/senja-scaled.jpg?v=2#top', 101 ),
 	'Rewrites synced attachment URL while preserving query string and fragment'
 );
+update_post_meta( 107, Penalis_Media_Offloader::META_STATUS, 'synced' );
+update_post_meta(
+	107,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'       => 'penalis-media',
+		'prefix'       => 'wp-content/uploads',
+		'files'        => array( '2026/12/foto senja.jpg' ),
+		'synced_files' => array( '2026/12/foto senja.jpg' ),
+		'failed_files' => array(),
+		'local_kept'   => true,
+	)
+);
 pm_assert_same(
 	'https://media.penalis.com/wp-content/uploads/2026/12/foto%20senja.jpg',
-	$rewriter->filter_attachment_url( 'http://penalis.com/wp-content/uploads/2026/12/foto%20senja.jpg', 101 ),
+	$rewriter->filter_attachment_url( 'http://penalis.com/wp-content/uploads/2026/12/foto%20senja.jpg', 107 ),
 	'Handles http scheme and avoids double-encoding %20'
 );
 
@@ -759,6 +776,20 @@ pm_assert_same(
 	'https://media.penalis.com/wp-content/uploads/2026/12/senja-scaled.jpg',
 	$srcset[1024]['url'],
 	'Rewrites srcset 1024w URL for synced attachment'
+);
+
+// Seed attachment 108 using legacy v1.0.0 metadata format (no explicit synced_files key) to verify backward compatibility.
+update_post_meta( 108, '_wp_attached_file', '2024/05/karya.jpg' );
+update_post_meta( 108, Penalis_Media_Offloader::META_STATUS, 'synced' );
+update_post_meta(
+	108,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'     => 'penalis-media',
+		'prefix'     => 'wp-content/uploads',
+		'files'      => array( '2024/05/karya.jpg', '2024/05/karya-300x200.jpg' ),
+		'local_kept' => true,
+	)
 );
 
 // filter_content respects rewrite_content_urls flag and exclusions.
@@ -923,6 +954,234 @@ pm_assert_same( 'edited-thumb', $fake_client->objects['wp-content/uploads/2026/1
 $meta_106_delta = get_post_meta( 106, Penalis_Media_Offloader::META_DATA, true );
 pm_assert_true( in_array( '2026/12/artikel-300x200.jpg', $meta_106_delta['files'], true ), 'Preserves previous R2 keys alongside edited key' );
 pm_assert_true( in_array( '2026/12/artikel-e1797-300x200.jpg', $meta_106_delta['files'], true ), 'Appends newly uploaded delta key to R2 metadata' );
+
+// -----------------------------------------------------------------------------
+// 12. Reproduction (Finding 1): Per-file status keeps pruned variants live on R2 & allows clean retry
+// -----------------------------------------------------------------------------
+file_put_contents( $tmp_uploads_dir . '/2026/12/edit-pruned.jpg', 'edit-pruned-main' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/edit-pruned-150x150.jpg', 'edit-pruned-thumb' );
+update_post_meta( 110, '_wp_attached_file', '2026/12/edit-pruned.jpg' );
+$prune_offloader->on_generate_attachment_metadata(
+	array(
+		'file'  => '2026/12/edit-pruned.jpg',
+		'sizes' => array( 'thumbnail' => array( 'file' => 'edit-pruned-150x150.jpg' ) ),
+	),
+	110,
+	'create'
+);
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/edit-pruned.jpg' ), 'Finding 1 setup: main image pruned after initial offload' );
+
+// Simulate later thumbnail edit failure while earlier variants exist only in R2.
+file_put_contents( $tmp_uploads_dir . '/2026/12/edit-pruned-e1800-300x200.jpg', 'new-edited-thumb' );
+$fake_client->fail_put_keys['wp-content/uploads/2026/12/edit-pruned-e1800-300x200.jpg'] = true;
+$edited_meta_110 = array(
+	'file'  => '2026/12/edit-pruned.jpg',
+	'sizes' => array( 'thumbnail' => array( 'file' => 'edit-pruned-e1800-300x200.jpg' ) ),
+);
+$prune_offloader->on_update_attachment_metadata( $edited_meta_110, 110 );
+
+pm_assert_same( 'failed', get_post_meta( 110, Penalis_Media_Offloader::META_STATUS, true ), 'Finding 1: status becomes failed when edited thumb fails' );
+$meta_110_partial = get_post_meta( 110, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_true( in_array( '2026/12/edit-pruned.jpg', $meta_110_partial['synced_files'], true ), 'Finding 1: earlier main variant stays recorded in synced_files' );
+pm_assert_true( in_array( '2026/12/edit-pruned-e1800-300x200.jpg', $meta_110_partial['failed_files'], true ), 'Finding 1: failed thumb recorded in failed_files' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/edit-pruned-e1800-300x200.jpg' ), 'Finding 1: new failed local file preserved' );
+
+pm_assert_same(
+	'https://media.penalis.com/wp-content/uploads/2026/12/edit-pruned.jpg',
+	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/edit-pruned.jpg', 110 ),
+	'Finding 1: main image continues serving from R2 during partial sub-size failure'
+);
+$partial_thumb_src = $rewriter->filter_attachment_image_src(
+	array( 'https://penalis.com/wp-content/uploads/2026/12/edit-pruned-e1800-300x200.jpg', 300, 200, true ),
+	110,
+	'thumbnail',
+	false
+);
+pm_assert_same(
+	'https://penalis.com/wp-content/uploads/2026/12/edit-pruned-e1800-300x200.jpg',
+	$partial_thumb_src[0],
+	'Finding 1: failed edited thumb remains local instead of pointing to missing R2 object'
+);
+$partial_srcset = $rewriter->filter_image_srcset(
+	array(
+		300  => array( 'url' => 'https://penalis.com/wp-content/uploads/2026/12/edit-pruned-e1800-300x200.jpg', 'descriptor' => 'w', 'value' => 300 ),
+		1024 => array( 'url' => 'https://penalis.com/wp-content/uploads/2026/12/edit-pruned.jpg', 'descriptor' => 'w', 'value' => 1024 ),
+	),
+	array( 300, 200 ),
+	'',
+	array(),
+	110
+);
+pm_assert_same( 'https://penalis.com/wp-content/uploads/2026/12/edit-pruned-e1800-300x200.jpg', $partial_srcset[300]['url'], 'Finding 1: failed srcset descriptor stays local' );
+pm_assert_same( 'https://media.penalis.com/wp-content/uploads/2026/12/edit-pruned.jpg', $partial_srcset[1024]['url'], 'Finding 1: synced srcset descriptor stays on R2' );
+
+// Recover R2 and run retry batch: must upload only missing thumb without re-reading pruned main file.
+$fake_client->fail_put_keys         = array();
+$meta_110_partial['next_retry_at']  = time() - 10;
+update_post_meta( 110, Penalis_Media_Offloader::META_DATA, $meta_110_partial );
+update_post_meta( 110, '_wp_attachment_metadata', $edited_meta_110 );
+
+$retry_110 = $prune_offloader->retry_failed_batch( 10 );
+pm_assert_same( 1, $retry_110['synced'], 'Finding 1: cron retry succeeds when only failed thumb remained local' );
+pm_assert_same( 'synced', get_post_meta( 110, Penalis_Media_Offloader::META_STATUS, true ), 'Finding 1: attachment 110 restored to synced after retry' );
+pm_assert_same( 'new-edited-thumb', $fake_client->objects['wp-content/uploads/2026/12/edit-pruned-e1800-300x200.jpg'], 'Finding 1: edited thumb uploaded on retry' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/edit-pruned-e1800-300x200.jpg' ), 'Finding 1: newly synced thumb pruned after recovery' );
+
+// -----------------------------------------------------------------------------
+// 13. Reproduction (Finding 2): filter_content verifies attachment sync per path before rewriting
+// -----------------------------------------------------------------------------
+update_post_meta( 111, '_wp_attached_file', '2026/12/inline-ok-scaled.jpg' );
+update_post_meta( 111, Penalis_Media_Offloader::META_STATUS, 'synced' );
+update_post_meta(
+	111,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'       => 'penalis-media',
+		'prefix'       => 'wp-content/uploads',
+		'files'        => array( '2026/12/inline-ok-scaled.jpg', '2026/12/inline-ok.jpg', '2026/12/inline-ok-300x200.jpg' ),
+		'synced_files' => array( '2026/12/inline-ok-scaled.jpg', '2026/12/inline-ok.jpg', '2026/12/inline-ok-300x200.jpg' ),
+		'failed_files' => array(),
+	)
+);
+update_post_meta( 112, '_wp_attached_file', '2026/12/partial.jpg' );
+update_post_meta( 112, Penalis_Media_Offloader::META_STATUS, 'failed' );
+update_post_meta(
+	112,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'       => 'penalis-media',
+		'prefix'       => 'wp-content/uploads',
+		'files'        => array( '2026/12/partial.jpg', '2026/12/partial-300x200.jpg' ),
+		'synced_files' => array( '2026/12/partial.jpg' ),
+		'failed_files' => array( '2026/12/partial-300x200.jpg' ),
+	)
+);
+
+$finding2_html = '<p>'
+	. '<a href="https://penalis.com/wp-content/uploads/2026/12/inline-ok.jpg">Original</a> '
+	. '<img src="https://penalis.com/wp-content/uploads/2026/12/inline-ok-300x200.jpg"> '
+	. '<a href="https://penalis.com/wp-content/uploads/2026/12/partial.jpg">SyncedPart</a> '
+	. '<img src="https://penalis.com/wp-content/uploads/2026/12/partial-300x200.jpg"> '
+	. '<img src="https://penalis.com/wp-content/uploads/2026/12/untracked-inline.jpg">'
+	. '</p>';
+$finding2_out = $content_rewriter->filter_content( $finding2_html );
+
+pm_assert_true( false !== strpos( $finding2_out, 'href="https://media.penalis.com/wp-content/uploads/2026/12/inline-ok.jpg"' ), 'Finding 2: rewrites synced original link URL in content' );
+pm_assert_true( false !== strpos( $finding2_out, 'src="https://media.penalis.com/wp-content/uploads/2026/12/inline-ok-300x200.jpg"' ), 'Finding 2: rewrites synced sub-size image URL in content' );
+pm_assert_true( false !== strpos( $finding2_out, 'href="https://media.penalis.com/wp-content/uploads/2026/12/partial.jpg"' ), 'Finding 2: rewrites confirmed synced variant on partial failure' );
+pm_assert_true( false !== strpos( $finding2_out, 'src="https://penalis.com/wp-content/uploads/2026/12/partial-300x200.jpg"' ), 'Finding 2: leaves failed variant URL local in content' );
+pm_assert_true( false !== strpos( $finding2_out, 'src="https://penalis.com/wp-content/uploads/2026/12/untracked-inline.jpg"' ), 'Finding 2: leaves untracked YYYY/MM URL untouched in content' );
+
+// -----------------------------------------------------------------------------
+// 14. Reproduction (Finding 3): retry_failed_batch scans past 30 exhausted items
+// -----------------------------------------------------------------------------
+delete_post_meta( 104, Penalis_Media_Offloader::META_STATUS );
+delete_post_meta( 112, Penalis_Media_Offloader::META_STATUS );
+
+$keep_offloader = new Penalis_Media_Offloader( $keep_cfg, $fake_client );
+for ( $idx = 201; $idx <= 235; $idx++ ) {
+	update_post_meta( $idx, Penalis_Media_Offloader::META_STATUS, 'failed' );
+	update_post_meta(
+		$idx,
+		Penalis_Media_Offloader::META_DATA,
+		array(
+			'bucket'        => 'penalis-media',
+			'prefix'        => 'wp-content/uploads',
+			'attempts'      => Penalis_Media_Offloader::MAX_RETRY_ATTEMPTS,
+			'next_retry_at' => 0,
+		)
+	);
+}
+file_put_contents( $tmp_uploads_dir . '/2026/12/queued-36.jpg', 'queued-36-bytes' );
+update_post_meta( 236, '_wp_attached_file', '2026/12/queued-36.jpg' );
+update_post_meta( 236, '_wp_attachment_metadata', array( 'file' => '2026/12/queued-36.jpg' ) );
+update_post_meta( 236, Penalis_Media_Offloader::META_STATUS, 'failed' );
+update_post_meta(
+	236,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'        => 'penalis-media',
+		'prefix'        => 'wp-content/uploads',
+		'files'         => array( '2026/12/queued-36.jpg' ),
+		'synced_files'  => array(),
+		'failed_files'  => array( '2026/12/queued-36.jpg' ),
+		'attempts'      => 1,
+		'next_retry_at' => time() - 30,
+	)
+);
+update_post_meta( 237, Penalis_Media_Offloader::META_STATUS, 'failed' );
+update_post_meta(
+	237,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'        => 'penalis-media',
+		'prefix'        => 'wp-content/uploads',
+		'attempts'      => 1,
+		'next_retry_at' => time() + 600,
+	)
+);
+
+$paginated_retry = $keep_offloader->retry_failed_batch( 10 );
+pm_assert_same( 1, $paginated_retry['processed'], 'Finding 3: processes failed attachment past 35 exhausted rows' );
+pm_assert_same( 1, $paginated_retry['synced'], 'Finding 3: syncs failed attachment past 35 exhausted rows' );
+pm_assert_same( 'synced', get_post_meta( 236, Penalis_Media_Offloader::META_STATUS, true ), 'Finding 3: attachment 236 marked synced' );
+pm_assert_same( 'queued-36-bytes', $fake_client->objects['wp-content/uploads/2026/12/queued-36.jpg'], 'Finding 3: queued-36.jpg uploaded to R2' );
+pm_assert_same( 'failed', get_post_meta( 237, Penalis_Media_Offloader::META_STATUS, true ), 'Finding 3: backoff attachment 237 deferred cleanly' );
+
+// -----------------------------------------------------------------------------
+// 15. Reproduction (Finding 4): Changing prefix on same bucket targets new prefix & avoids stale URLs
+// -----------------------------------------------------------------------------
+file_put_contents( $tmp_uploads_dir . '/2026/12/prefix-shift.jpg', 'prefix-shift-bytes' );
+$fake_client->objects['legacy-uploads/2026/12/prefix-shift.jpg'] = 'prefix-shift-bytes';
+update_post_meta( 113, '_wp_attached_file', '2026/12/prefix-shift.jpg' );
+update_post_meta( 113, '_wp_attachment_metadata', array( 'file' => '2026/12/prefix-shift.jpg' ) );
+update_post_meta( 113, Penalis_Media_Offloader::META_STATUS, 'synced' );
+update_post_meta(
+	113,
+	Penalis_Media_Offloader::META_DATA,
+	array(
+		'bucket'       => 'penalis-media',
+		'prefix'       => 'legacy-uploads',
+		'files'        => array( '2026/12/prefix-shift.jpg' ),
+		'synced_files' => array( '2026/12/prefix-shift.jpg' ),
+		'failed_files' => array(),
+		'local_kept'   => true,
+	)
+);
+
+$new_prefix_cfg = new Penalis_Media_Config(
+	array_merge(
+		$base_creds,
+		array(
+			'prefix'       => 'media-v2',
+			'write_mode'   => 'force-write',
+			'environment'  => 'local',
+			'remove_local' => false,
+		)
+	)
+);
+$new_prefix_rewriter  = new Penalis_Media_URL_Rewriter( $new_prefix_cfg );
+$new_prefix_offloader = new Penalis_Media_Offloader( $new_prefix_cfg, $fake_client );
+
+pm_assert_same(
+	'https://media.penalis.com/legacy-uploads/2026/12/prefix-shift.jpg',
+	$new_prefix_rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/prefix-shift.jpg', 113 ),
+	'Finding 4: URL rewriter honors stored prefix before object is migrated to new prefix'
+);
+
+$prune_mismatch = $new_prefix_offloader->prune_attachment_local( 113 );
+pm_assert_same( 'skipped', $prune_mismatch['status'], 'Finding 4: prune skips when stored prefix differs from configured prefix' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/prefix-shift.jpg' ), 'Finding 4: local file preserved on prefix mismatch' );
+
+$prefix_res = $new_prefix_offloader->offload_attachment( 113, null, false );
+pm_assert_same( true, $prefix_res['ok'], 'Finding 4: non-forced offload re-uploads when prefix changed on same bucket' );
+pm_assert_true( empty( $prefix_res['skipped'] ), 'Finding 4: delta skip bypassed when prefix changed' );
+pm_assert_same( 'prefix-shift-bytes', $fake_client->objects['media-v2/2026/12/prefix-shift.jpg'], 'Finding 4: object uploaded under new prefix' );
+pm_assert_same(
+	'https://media.penalis.com/media-v2/2026/12/prefix-shift.jpg',
+	$new_prefix_rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/prefix-shift.jpg', 113 ),
+	'Finding 4: URL rewriter uses new prefix after offload updates attachment metadata'
+);
 
 pm_remove_dir_recursive( $tmp_uploads_dir );
 

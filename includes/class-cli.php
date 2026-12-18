@@ -349,7 +349,7 @@ final class Penalis_Media_CLI {
 					continue;
 				}
 
-				$res = $this->offloader->offload_attachment( $att_id, null, $force || 'failed' === $cur_status );
+				$res = $this->offloader->offload_attachment( $att_id, null, $force );
 				if ( ! empty( $res['ok'] ) ) {
 					if ( ! empty( $res['skipped'] ) ) {
 						++$skipped;

@@ -416,10 +416,11 @@ final class Penalis_Media_Config {
 	 *
 	 * Rejects empty paths, current-directory dots, and parent-directory traversal (`..`).
 	 *
-	 * @param string $relative_path Path relative to uploads directory (e.g. '2026/12/senja.jpg').
+	 * @param string      $relative_path   Path relative to uploads directory (e.g. '2026/12/senja.jpg').
+	 * @param string|null $prefix_override Optional explicit bucket prefix instead of configured prefix.
 	 * @return string Full object key inside the bucket, or empty string if invalid.
 	 */
-	public function object_key( string $relative_path ): string {
+	public function object_key( string $relative_path, ?string $prefix_override = null ): string {
 		$normalized = str_replace( '\\', '/', trim( $relative_path ) );
 		$normalized = trim( $normalized, '/' );
 
@@ -438,26 +439,30 @@ final class Penalis_Media_Config {
 		}
 
 		$clean_relative = implode( '/', $clean );
+		$target_prefix  = null !== $prefix_override
+			? self::normalize_prefix( $prefix_override )
+			: $this->prefix;
 
-		if ( '' === $this->prefix ) {
+		if ( '' === $target_prefix ) {
 			return $clean_relative;
 		}
 
-		return $this->prefix . '/' . $clean_relative;
+		return $target_prefix . '/' . $clean_relative;
 	}
 
 	/**
 	 * Build the public CDN URL for a relative uploads path.
 	 *
-	 * @param string $relative_path Path relative to uploads directory.
+	 * @param string      $relative_path   Path relative to uploads directory.
+	 * @param string|null $prefix_override Optional explicit bucket prefix instead of configured prefix.
 	 * @return string Public URL or empty string when URL rewriting is disabled or path is invalid.
 	 */
-	public function public_object_url( string $relative_path ): string {
+	public function public_object_url( string $relative_path, ?string $prefix_override = null ): string {
 		if ( ! $this->can_rewrite_urls() ) {
 			return '';
 		}
 
-		$key = $this->object_key( $relative_path );
+		$key = $this->object_key( $relative_path, $prefix_override );
 		if ( '' === $key ) {
 			return '';
 		}
@@ -465,6 +470,46 @@ final class Penalis_Media_Config {
 		$encoded_segments = array_map( 'rawurlencode', explode( '/', $key ) );
 
 		return $this->public_url . '/' . implode( '/', $encoded_segments );
+	}
+
+	/**
+	 * Check whether saved R2 attachment metadata matches the configured bucket and prefix.
+	 *
+	 * @param array<string, mixed> $meta_data Recorded `_penalis_media_r2` metadata array.
+	 * @return bool
+	 */
+	public function matches_storage_target( array $meta_data ): bool {
+		if ( ! $this->matches_bucket_for_read( $meta_data ) ) {
+			return false;
+		}
+
+		if ( ! array_key_exists( 'prefix', $meta_data ) ) {
+			return false;
+		}
+
+		return self::normalize_prefix( (string) $meta_data['prefix'] ) === $this->prefix;
+	}
+
+	/**
+	 * Check whether saved R2 attachment metadata belongs to the active bucket when reading/rewriting URLs.
+	 *
+	 * In local read-only mode `PENALIS_MEDIA_R2_BUCKET` may be unset while `PUBLIC_URL` is configured,
+	 * so any non-empty recorded bucket is accepted unless an explicit bucket mismatch is configured.
+	 *
+	 * @param array<string, mixed> $meta_data Recorded `_penalis_media_r2` metadata array.
+	 * @return bool
+	 */
+	public function matches_bucket_for_read( array $meta_data ): bool {
+		$saved_bucket = self::sanitize_bucket( (string) ( $meta_data['bucket'] ?? '' ) );
+		if ( '' === $saved_bucket ) {
+			return false;
+		}
+
+		if ( '' === $this->bucket ) {
+			return true;
+		}
+
+		return $saved_bucket === $this->bucket;
 	}
 
 	/**

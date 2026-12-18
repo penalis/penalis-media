@@ -28,7 +28,7 @@ define( 'PENALIS_MEDIA_R2_PUBLIC_URL', 'https://media.penalis.com' );
 define( 'PENALIS_MEDIA_R2_PREFIX', 'wp-content/uploads' );
 define( 'PENALIS_MEDIA_R2_REMOVE_LOCAL', false ); // Enable true after soak period
 define( 'PENALIS_MEDIA_R2_WRITE_MODE', 'auto' );  // 'auto' | 'read-only' | 'force-write'
-define( 'PENALIS_MEDIA_R2_REWRITE_CONTENT', false );
+define( 'PENALIS_MEDIA_R2_REWRITE_CONTENT', true ); // Verifies attachment synced status before rewriting inline YYYY/MM/... URLs
 define( 'PENALIS_MEDIA_R2_CACHE_CONTROL', 'public, max-age=31536000, immutable' );
 define( 'PENALIS_MEDIA_R2_TIMEOUT', 15 );
 ```
@@ -78,7 +78,7 @@ define( 'PENALIS_MEDIA_R2_WRITE_MODE', 'read-only' );
    wp penalis-media offload --status=failed
    wp penalis-media offload --status=untracked --limit=100
    ```
-5. After the production soak period, prune verified local copies to reclaim VPS disk space:
+5. Before removing local files, ensure `PENALIS_MEDIA_R2_REWRITE_CONTENT` is `true` (or rewrite legacy `post_content` URLs in the database) and validate published articles containing inline `<img src>` images and `<a href>` links to original upload files so every `/wp-content/uploads/YYYY/MM/...` URL resolves from R2. Only after validating content URLs and completing the soak period should you prune verified local copies to reclaim VPS disk space:
    ```bash
    wp penalis-media prune-local --verify-head --dry-run
    wp penalis-media prune-local --verify-head
