@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Handles signed S3 API requests against Cloudflare R2.
  */
-final class Penalis_Media_R2_Client {
+final class Penalis_Media_R2_Client implements Penalis_Media_Storage_Client {
 
 	/**
 	 * Cloudflare R2 SigV4 region identifier.
@@ -530,6 +530,146 @@ final class Penalis_Media_R2_Client {
 		}
 
 		return $results;
+	}
+
+	/**
+	 * Download an object from R2 to a local file via atomic temp-file rename.
+	 *
+	 * Allowed whenever API credentials are present, including read-only mode.
+	 *
+	 * @param string $object_key Full bucket object key.
+	 * @param string $local_path Destination absolute local path.
+	 * @return array{ok: bool, status: int, error: string}
+	 */
+	public function get_object_to_file( string $object_key, string $local_path ): array {
+		if ( ! $this->config->has_credentials() ) {
+			return array(
+				'ok'     => false,
+				'status' => 0,
+				'error'  => 'R2 credentials are incomplete.',
+			);
+		}
+
+		$clean_key = trim( str_replace( '\\', '/', $object_key ), '/' );
+		if ( '' === $clean_key || '' === trim( $local_path ) ) {
+			return array(
+				'ok'     => false,
+				'status' => 0,
+				'error'  => 'Object key and local path must not be empty.',
+			);
+		}
+
+		if ( ! function_exists( 'curl_init' ) ) {
+			return array(
+				'ok'     => false,
+				'status' => 0,
+				'error'  => 'PHP cURL extension is required for R2 transfers.',
+			);
+		}
+
+		$tmp_path = $local_path . '.pmtmp';
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming R2 GET directly to a temp file avoids buffering media in PHP memory.
+		$fh = fopen( $tmp_path, 'wb' );
+		if ( false === $fh ) {
+			return array(
+				'ok'     => false,
+				'status' => 0,
+				'error'  => 'Failed to open temporary file for R2 download.',
+			);
+		}
+
+		$signed = $this->build_signed_request( 'GET', $clean_key, self::EMPTY_PAYLOAD_SHA256 );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_init -- Streaming signed R2 GET directly to disk.
+		$ch = curl_init( (string) $signed['url'] );
+		if ( false === $ch ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing temp file handle on cURL init failure.
+			fclose( $fh );
+			self::delete_temp_file( $tmp_path );
+			return array(
+				'ok'     => false,
+				'status' => 0,
+				'error'  => 'Failed to initialize cURL handle.',
+			);
+		}
+
+		$errno  = 0;
+		$error  = '';
+		$status = 0;
+
+		try {
+			$options = self::base_curl_options(
+				'GET',
+				self::format_header_lines( (array) $signed['headers'] ),
+				$this->config->timeout(),
+				false
+			);
+
+			$options[ CURLOPT_RETURNTRANSFER ] = false;
+			$options[ CURLOPT_FILE ]           = $fh;
+
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt_array -- Applying streaming GET options.
+			curl_setopt_array( $ch, $options );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_exec -- Executing signed R2 GET transfer.
+			curl_exec( $ch );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_errno -- Inspecting cURL transfer error.
+			$errno = curl_errno( $ch );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_error -- Reading cURL transfer error message.
+			$error = curl_error( $ch );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_getinfo -- Reading HTTP status code from R2 response.
+			$status = (int) curl_getinfo( $ch, CURLINFO_RESPONSE_CODE );
+		} finally {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_close -- Releasing handle cleanly.
+			curl_close( $ch );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing temp file before atomic rename or cleanup.
+			fclose( $fh );
+		}
+
+		if ( 0 !== $errno || 200 !== $status ) {
+			self::delete_temp_file( $tmp_path );
+			return array(
+				'ok'     => false,
+				'status' => $status,
+				'error'  => 0 !== $errno
+					? ( '' !== $error ? $error : 'cURL error ' . $errno )
+					: sprintf( 'R2 GET rejected with HTTP %d.', $status ),
+			);
+		}
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Atomic move of verified temp file into final local attachment path.
+		if ( ! rename( $tmp_path, $local_path ) ) {
+			self::delete_temp_file( $tmp_path );
+			return array(
+				'ok'     => false,
+				'status' => $status,
+				'error'  => 'Failed to move downloaded file into destination path.',
+			);
+		}
+
+		return array(
+			'ok'     => true,
+			'status' => 200,
+			'error'  => '',
+		);
+	}
+
+	/**
+	 * Remove a temporary download file cleanly.
+	 *
+	 * @param string $tmp_path Temporary file path.
+	 * @return void
+	 */
+	private static function delete_temp_file( string $tmp_path ): void {
+		if ( ! file_exists( $tmp_path ) ) {
+			return;
+		}
+
+		if ( function_exists( 'wp_delete_file' ) ) {
+			wp_delete_file( $tmp_path );
+			return;
+		}
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Standalone test/early fallback cleanup for failed temp download.
+		unlink( $tmp_path );
 	}
 
 	/**

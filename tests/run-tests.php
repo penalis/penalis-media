@@ -10,8 +10,18 @@
 declare(strict_types=1);
 
 define( 'ABSPATH', __DIR__ . '/../' );
+if ( ! defined( 'MINUTE_IN_SECONDS' ) ) {
+	define( 'MINUTE_IN_SECONDS', 60 );
+}
 
-$GLOBALS['pm_test_env'] = 'local';
+$GLOBALS['pm_test_env']       = 'local';
+$GLOBALS['pm_test_uploads']   = array(
+	'basedir' => sys_get_temp_dir(),
+	'baseurl' => 'https://penalis.com/wp-content/uploads',
+	'error'   => false,
+);
+$GLOBALS['pm_test_post_meta'] = array();
+$GLOBALS['pm_test_cron']      = array();
 
 if ( ! function_exists( 'wp_get_environment_type' ) ) {
 	function wp_get_environment_type(): string {
@@ -25,8 +35,96 @@ if ( ! function_exists( 'wp_parse_url' ) ) {
 	}
 }
 
+if ( ! function_exists( '__' ) ) {
+	function __( string $text, string $domain = 'default' ): string {
+		unset( $domain );
+		return $text;
+	}
+}
+
+if ( ! function_exists( 'wp_upload_dir' ) ) {
+	function wp_upload_dir(): array {
+		return $GLOBALS['pm_test_uploads'];
+	}
+}
+
+if ( ! function_exists( 'get_post_meta' ) ) {
+	function get_post_meta( int $post_id, string $key = '', bool $single = false ) {
+		unset( $single );
+		return $GLOBALS['pm_test_post_meta'][ $post_id ][ $key ] ?? '';
+	}
+}
+
+if ( ! function_exists( 'update_post_meta' ) ) {
+	function update_post_meta( int $post_id, string $meta_key, $meta_value ): bool {
+		if ( ! isset( $GLOBALS['pm_test_post_meta'][ $post_id ] ) ) {
+			$GLOBALS['pm_test_post_meta'][ $post_id ] = array();
+		}
+		$GLOBALS['pm_test_post_meta'][ $post_id ][ $meta_key ] = $meta_value;
+		return true;
+	}
+}
+
+if ( ! function_exists( 'delete_post_meta' ) ) {
+	function delete_post_meta( int $post_id, string $meta_key ): bool {
+		unset( $GLOBALS['pm_test_post_meta'][ $post_id ][ $meta_key ] );
+		return true;
+	}
+}
+
+if ( ! function_exists( 'wp_delete_file' ) ) {
+	function wp_delete_file( string $file ): void {
+		if ( file_exists( $file ) ) {
+			@unlink( $file );
+		}
+	}
+}
+
+if ( ! function_exists( 'wp_mkdir_p' ) ) {
+	function wp_mkdir_p( string $target ): bool {
+		if ( is_dir( $target ) ) {
+			return true;
+		}
+		return mkdir( $target, 0775, true );
+	}
+}
+
+if ( ! function_exists( 'get_posts' ) ) {
+	function get_posts( array $args = array() ): array {
+		$target_status = '';
+		if ( ! empty( $args['meta_query'][0]['key'] ) && Penalis_Media_Offloader::META_STATUS === $args['meta_query'][0]['key'] ) {
+			$target_status = (string) ( $args['meta_query'][0]['value'] ?? '' );
+		}
+		$ids = array();
+		foreach ( $GLOBALS['pm_test_post_meta'] as $post_id => $meta_map ) {
+			if ( '' === $target_status || ( (string) ( $meta_map[ Penalis_Media_Offloader::META_STATUS ] ?? '' ) === $target_status ) ) {
+				$ids[] = (int) $post_id;
+			}
+		}
+		sort( $ids );
+		$limit = isset( $args['posts_per_page'] ) ? (int) $args['posts_per_page'] : 10;
+		return array_slice( $ids, 0, max( 1, $limit ) );
+	}
+}
+
+if ( ! function_exists( 'wp_next_scheduled' ) ) {
+	function wp_next_scheduled( string $hook ) {
+		return $GLOBALS['pm_test_cron'][ $hook ] ?? false;
+	}
+}
+
+if ( ! function_exists( 'wp_schedule_single_event' ) ) {
+	function wp_schedule_single_event( int $timestamp, string $hook ): bool {
+		$GLOBALS['pm_test_cron'][ $hook ] = $timestamp;
+		return true;
+	}
+}
+
 require_once __DIR__ . '/../includes/class-config.php';
+require_once __DIR__ . '/../includes/class-storage-client.php';
 require_once __DIR__ . '/../includes/class-r2-client.php';
+require_once __DIR__ . '/../includes/class-offloader.php';
+require_once __DIR__ . '/../includes/class-url-rewriter.php';
 
 $pm_assertions = 0;
 
@@ -279,9 +377,12 @@ pm_assert_same( 'https://1234567890abcdef.r2.cloudflarestorage.com/penalis-media
 // 6. Penalis_Media_R2_Client: Write guard blocks network mutations & MIME detect
 // -----------------------------------------------------------------------------
 $blocked_cfg = new Penalis_Media_Config(
-	$base_creds + array(
-		'write_mode'  => 'auto',
-		'environment' => 'local',
+	array_merge(
+		$base_creds,
+		array(
+			'write_mode'  => 'auto',
+			'environment' => 'local',
+		)
 	)
 );
 $blocked_client = new Penalis_Media_R2_Client( $blocked_cfg );
@@ -315,5 +416,350 @@ pm_assert_same( 'image/jpeg', Penalis_Media_R2_Client::detect_content_type( '/tm
 pm_assert_same( 'image/webp', Penalis_Media_R2_Client::detect_content_type( '/tmp/photo.webp' ), 'Detects WebP' );
 pm_assert_same( 'image/svg+xml', Penalis_Media_R2_Client::detect_content_type( '/tmp/logo.svg' ), 'Detects SVG' );
 pm_assert_same( 'application/octet-stream', Penalis_Media_R2_Client::detect_content_type( '/tmp/archive.unknownbin' ), 'Unknown falls back to octet-stream' );
+
+// -----------------------------------------------------------------------------
+// 7. Penalis_Media_Offloader: Collect files, offload, duplicate skip, prune, fail-open, retry, delete, edit restore
+// -----------------------------------------------------------------------------
+final class Penalis_Media_Fake_Storage_Client implements Penalis_Media_Storage_Client {
+	/** @var array<string, string> */
+	public array $objects = array();
+	/** @var array<string, bool> */
+	public array $fail_put_keys = array();
+	/** @var int */
+	public int $put_calls = 0;
+	/** @var string[] */
+	public array $deleted_keys = array();
+	/** @var string[] */
+	public array $get_calls = array();
+
+	public function test_connection(): array {
+		return array( 'ok' => true, 'status' => 200, 'error' => '' );
+	}
+
+	public function head_object( string $object_key ): array {
+		$exists = isset( $this->objects[ $object_key ] );
+		return array(
+			'ok'     => true,
+			'exists' => $exists,
+			'status' => $exists ? 200 : 404,
+			'error'  => '',
+		);
+	}
+
+	public function put_object( string $object_key, string $local_path, string $content_type = '' ): array {
+		$res = $this->put_batch( array( array( 'key' => $object_key, 'path' => $local_path, 'content_type' => $content_type ) ), 1 );
+		return $res[ $object_key ];
+	}
+
+	public function put_batch( array $items, int $concurrency = 6 ): array {
+		unset( $concurrency );
+		++$this->put_calls;
+		$results = array();
+		foreach ( $items as $item ) {
+			$key  = (string) $item['key'];
+			$path = (string) $item['path'];
+			if ( ! empty( $this->fail_put_keys[ $key ] ) ) {
+				$results[ $key ] = array( 'ok' => false, 'status' => 503, 'error' => 'Simulated R2 503 timeout' );
+				continue;
+			}
+			$this->objects[ $key ] = (string) file_get_contents( $path );
+			$results[ $key ]       = array( 'ok' => true, 'status' => 200, 'error' => '' );
+		}
+		return $results;
+	}
+
+	public function delete_object( string $object_key ): array {
+		$res = $this->delete_batch( array( $object_key ), 1 );
+		return $res[ $object_key ];
+	}
+
+	public function delete_batch( array $object_keys, int $concurrency = 6 ): array {
+		unset( $concurrency );
+		$results = array();
+		foreach ( $object_keys as $key ) {
+			$this->deleted_keys[] = $key;
+			unset( $this->objects[ $key ] );
+			$results[ $key ] = array( 'ok' => true, 'status' => 204, 'error' => '' );
+		}
+		return $results;
+	}
+
+	public function get_object_to_file( string $object_key, string $local_path ): array {
+		$this->get_calls[] = $object_key;
+		if ( ! isset( $this->objects[ $object_key ] ) ) {
+			return array( 'ok' => false, 'status' => 404, 'error' => 'Not found in fake R2' );
+		}
+		file_put_contents( $local_path, $this->objects[ $object_key ] );
+		return array( 'ok' => true, 'status' => 200, 'error' => '' );
+	}
+}
+
+function pm_remove_dir_recursive( string $dir ): void {
+	if ( ! is_dir( $dir ) ) {
+		return;
+	}
+	$items = scandir( $dir );
+	if ( ! is_array( $items ) ) {
+		return;
+	}
+	foreach ( $items as $item ) {
+		if ( '.' === $item || '..' === $item ) {
+			continue;
+		}
+		$path = $dir . '/' . $item;
+		if ( is_dir( $path ) ) {
+			pm_remove_dir_recursive( $path );
+		} else {
+			@unlink( $path );
+		}
+	}
+	@rmdir( $dir );
+}
+
+$tmp_uploads_dir = sys_get_temp_dir() . '/pm-uploads-' . uniqid();
+wp_mkdir_p( $tmp_uploads_dir . '/2026/12' );
+$GLOBALS['pm_test_uploads'] = array(
+	'basedir' => $tmp_uploads_dir,
+	'baseurl' => 'https://penalis.com/wp-content/uploads',
+	'error'   => false,
+);
+
+$fake_client = new Penalis_Media_Fake_Storage_Client();
+$keep_cfg    = new Penalis_Media_Config(
+	array_merge(
+		$base_creds,
+		array(
+			'environment'  => 'production',
+			'remove_local' => false,
+		)
+	)
+);
+$offloader   = new Penalis_Media_Offloader( $keep_cfg, $fake_client );
+
+// Create attachment 101 files: -scaled + original + thumbnail + WebP source.
+file_put_contents( $tmp_uploads_dir . '/2026/12/senja-scaled.jpg', 'scaled-bytes-1234' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/senja.jpg', 'orig-bytes-123456' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/senja-300x200.jpg', 'thumb-bytes' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/senja-300x200.webp', 'thumb-webp-bytes' );
+
+$att_meta_101 = array(
+	'file'           => '2026/12/senja-scaled.jpg',
+	'original_image' => 'senja.jpg',
+	'sizes'          => array(
+		'thumbnail' => array(
+			'file'    => 'senja-300x200.jpg',
+			'sources' => array(
+				'image/webp' => array( 'file' => 'senja-300x200.webp' ),
+			),
+		),
+	),
+);
+update_post_meta( 101, '_wp_attached_file', '2026/12/senja-scaled.jpg' );
+update_post_meta( 101, '_wp_attachment_metadata', $att_meta_101 );
+
+$collected = $offloader->collect_attachment_files( 101, $att_meta_101 );
+pm_assert_same(
+	array(
+		'2026/12/senja-scaled.jpg',
+		'2026/12/senja.jpg',
+		'2026/12/senja-300x200.jpg',
+		'2026/12/senja-300x200.webp',
+	),
+	$collected,
+	'collect_attachment_files includes primary, original_image, sizes, and WebP sources'
+);
+
+$updated_meta_101 = $offloader->on_generate_attachment_metadata( $att_meta_101, 101, 'create' );
+pm_assert_same( 'synced', get_post_meta( 101, Penalis_Media_Offloader::META_STATUS, true ), 'Successful upload sets status synced' );
+pm_assert_same( 4, count( $fake_client->objects ), 'All 4 objects uploaded to R2' );
+pm_assert_same( 17, $updated_meta_101['filesize'], 'Primary filesize populated in metadata' );
+pm_assert_same( 11, $updated_meta_101['sizes']['thumbnail']['filesize'], 'Sub-size filesize populated in metadata' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/senja-scaled.jpg' ), 'Local files kept when REMOVE_LOCAL is false' );
+
+$calls_before_dup = $fake_client->put_calls;
+$offloader->on_update_attachment_metadata( $updated_meta_101, 101 );
+pm_assert_same( $calls_before_dup, $fake_client->put_calls, 'on_update_attachment_metadata skips duplicate upload when files unchanged' );
+
+// Attachment 102 with REMOVE_LOCAL = true + on-demand image editor restore.
+$prune_cfg       = new Penalis_Media_Config(
+	array_merge(
+		$base_creds,
+		array(
+			'environment'  => 'production',
+			'remove_local' => true,
+		)
+	)
+);
+$prune_offloader = new Penalis_Media_Offloader( $prune_cfg, $fake_client );
+
+file_put_contents( $tmp_uploads_dir . '/2026/12/puisi.png', 'puisi-png-data' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/puisi-150x150.png', 'puisi-thumb' );
+$att_meta_102 = array(
+	'file'  => '2026/12/puisi.png',
+	'sizes' => array(
+		'thumbnail' => array( 'file' => 'puisi-150x150.png' ),
+	),
+);
+update_post_meta( 102, '_wp_attached_file', '2026/12/puisi.png' );
+update_post_meta( 102, '_wp_attachment_metadata', $att_meta_102 );
+
+$updated_meta_102 = $prune_offloader->on_generate_attachment_metadata( $att_meta_102, 102, 'create' );
+pm_assert_same( 'synced', get_post_meta( 102, Penalis_Media_Offloader::META_STATUS, true ), 'Prune offload marks synced' );
+pm_assert_same( 14, $updated_meta_102['filesize'], 'Filesize populated before local deletion' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/puisi.png' ), 'Primary local file pruned when REMOVE_LOCAL=true' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/puisi-150x150.png' ), 'Thumbnail local file pruned when REMOVE_LOCAL=true' );
+$meta_102_r2 = get_post_meta( 102, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( false, $meta_102_r2['local_kept'], 'META_DATA records local_kept=false after pruning' );
+
+// Image editor restores missing file on demand.
+$restored_path = $prune_offloader->on_load_image_to_edit_path( $tmp_uploads_dir . '/2026/12/puisi.png', 102, 'full' );
+pm_assert_same( $tmp_uploads_dir . '/2026/12/puisi.png', $restored_path, 'on_load_image_to_edit_path returns path' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/puisi.png' ), 'Missing file restored locally from R2' );
+pm_assert_same( 'puisi-png-data', file_get_contents( $tmp_uploads_dir . '/2026/12/puisi.png' ), 'Restored file contents match R2 object' );
+$get_calls_count = count( $fake_client->get_calls );
+$prune_offloader->on_load_image_to_edit_path( $tmp_uploads_dir . '/2026/12/puisi.png', 102, 'full' );
+pm_assert_same( $get_calls_count, count( $fake_client->get_calls ), 'Does not download when local file already exists' );
+
+// Delete attachment removes exact R2 keys, skips on bucket mismatch.
+$prune_offloader->on_delete_attachment( 102 );
+pm_assert_true( ! isset( $fake_client->objects['wp-content/uploads/2026/12/puisi.png'] ), 'on_delete_attachment removes primary R2 object' );
+pm_assert_true( ! isset( $fake_client->objects['wp-content/uploads/2026/12/puisi-150x150.png'] ), 'on_delete_attachment removes sub-size R2 object' );
+
+$other_bucket_cfg       = new Penalis_Media_Config(
+	array_merge( $base_creds, array( 'bucket' => 'another-bucket', 'environment' => 'production' ) )
+);
+$other_bucket_offloader = new Penalis_Media_Offloader( $other_bucket_cfg, $fake_client );
+$del_count_before       = count( $fake_client->deleted_keys );
+$other_bucket_offloader->on_delete_attachment( 101 );
+pm_assert_same( $del_count_before, count( $fake_client->deleted_keys ), 'Skips R2 deletion when attachment bucket mismatches config bucket' );
+
+// Attachment 103: Partial upload failure -> fail-open, local files kept, retry succeeds.
+file_put_contents( $tmp_uploads_dir . '/2026/12/cerpen.jpg', 'cerpen-orig' );
+file_put_contents( $tmp_uploads_dir . '/2026/12/cerpen-300x200.jpg', 'cerpen-thumb' );
+update_post_meta( 103, '_wp_attached_file', '2026/12/cerpen.jpg' );
+update_post_meta(
+	103,
+	'_wp_attachment_metadata',
+	array(
+		'file'  => '2026/12/cerpen.jpg',
+		'sizes' => array( 'thumbnail' => array( 'file' => 'cerpen-300x200.jpg' ) ),
+	)
+);
+$fake_client->fail_put_keys['wp-content/uploads/2026/12/cerpen-300x200.jpg'] = true;
+
+$fail_res = $prune_offloader->offload_attachment( 103 );
+pm_assert_same( false, $fail_res['ok'], 'Partial upload failure reports ok=false' );
+pm_assert_same( 'failed', get_post_meta( 103, Penalis_Media_Offloader::META_STATUS, true ), 'Partial failure marks attachment failed' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/cerpen.jpg' ), 'Primary file preserved on partial failure despite REMOVE_LOCAL=true' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/cerpen-300x200.jpg' ), 'Sub-size file preserved on partial failure' );
+pm_assert_true( false !== wp_next_scheduled( Penalis_Media_Offloader::CRON_HOOK ), 'Retry cron scheduled after failure' );
+
+$meta_103_fail = get_post_meta( 103, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( 1, $meta_103_fail['attempts'], 'Failure attempts incremented to 1' );
+pm_assert_true( $meta_103_fail['next_retry_at'] > time(), 'next_retry_at set in future' );
+
+// Clear failure and make attachment 103 eligible for cron retry immediately.
+$fake_client->fail_put_keys        = array();
+$meta_103_fail['next_retry_at']    = time() - 10;
+update_post_meta( 103, Penalis_Media_Offloader::META_DATA, $meta_103_fail );
+
+$retry_summary = $prune_offloader->retry_failed_batch( 10 );
+pm_assert_same( 1, $retry_summary['processed'], 'Retry batch processed 1 failed attachment' );
+pm_assert_same( 1, $retry_summary['synced'], 'Retry batch synced attachment 103' );
+pm_assert_same( 'synced', get_post_meta( 103, Penalis_Media_Offloader::META_STATUS, true ), 'Attachment 103 status transitioned to synced after retry' );
+
+// -----------------------------------------------------------------------------
+// 8. Penalis_Media_URL_Rewriter: Attachment URL, srcset, exclusions & legacy content
+// -----------------------------------------------------------------------------
+$rewriter = new Penalis_Media_URL_Rewriter( $readonly_cfg );
+
+pm_assert_same(
+	'https://media.penalis.com/wp-content/uploads/2026/12/senja-scaled.jpg?v=2#top',
+	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/senja-scaled.jpg?v=2#top', 101 ),
+	'Rewrites synced attachment URL while preserving query string and fragment'
+);
+pm_assert_same(
+	'https://media.penalis.com/wp-content/uploads/2026/12/foto%20senja.jpg',
+	$rewriter->filter_attachment_url( 'http://penalis.com/wp-content/uploads/2026/12/foto%20senja.jpg', 101 ),
+	'Handles http scheme and avoids double-encoding %20'
+);
+
+// Untracked/failed attachments must NOT be rewritten.
+update_post_meta( 104, Penalis_Media_Offloader::META_STATUS, 'failed' );
+pm_assert_same(
+	'https://penalis.com/wp-content/uploads/2026/12/failed.jpg',
+	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/failed.jpg', 104 ),
+	'Does not rewrite failed attachment URL'
+);
+pm_assert_same(
+	'https://penalis.com/wp-content/uploads/2026/12/untracked.jpg',
+	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/2026/12/untracked.jpg', 999 ),
+	'Does not rewrite untracked attachment URL'
+);
+
+// Excluded directories stay local even if somehow queried.
+pm_assert_same(
+	'https://penalis.com/wp-content/uploads/penalis-avatars/user-5.jpg',
+	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/penalis-avatars/user-5.jpg', 101 ),
+	'Excludes penalis-avatars from URL rewriting'
+);
+pm_assert_same(
+	'https://penalis.com/wp-content/uploads/rank-math/sitemap.xml',
+	$rewriter->filter_attachment_url( 'https://penalis.com/wp-content/uploads/rank-math/sitemap.xml', 101 ),
+	'Excludes rank-math from URL rewriting'
+);
+
+$img_src = $rewriter->filter_attachment_image_src(
+	array( 'https://penalis.com/wp-content/uploads/2026/12/senja-300x200.jpg', 300, 200, true ),
+	101,
+	'thumbnail',
+	false
+);
+pm_assert_same(
+	'https://media.penalis.com/wp-content/uploads/2026/12/senja-300x200.jpg',
+	$img_src[0],
+	'Rewrites wp_get_attachment_image_src URL for synced attachment'
+);
+
+$srcset = $rewriter->filter_image_srcset(
+	array(
+		300  => array( 'url' => 'https://penalis.com/wp-content/uploads/2026/12/senja-300x200.jpg', 'descriptor' => 'w', 'value' => 300 ),
+		1024 => array( 'url' => 'https://penalis.com/wp-content/uploads/2026/12/senja-scaled.jpg', 'descriptor' => 'w', 'value' => 1024 ),
+	),
+	array( 300, 200 ),
+	'',
+	array(),
+	101
+);
+pm_assert_same(
+	'https://media.penalis.com/wp-content/uploads/2026/12/senja-300x200.jpg',
+	$srcset[300]['url'],
+	'Rewrites srcset 300w URL for synced attachment'
+);
+pm_assert_same(
+	'https://media.penalis.com/wp-content/uploads/2026/12/senja-scaled.jpg',
+	$srcset[1024]['url'],
+	'Rewrites srcset 1024w URL for synced attachment'
+);
+
+// filter_content respects rewrite_content_urls flag and exclusions.
+$sample_html = '<p><img src="https://penalis.com/wp-content/uploads/2024/05/karya.jpg" srcset="https://penalis.com/wp-content/uploads/2024/05/karya-300x200.jpg 300w, https://penalis.com/wp-content/uploads/2024/05/karya.jpg 800w"><img src="https://penalis.com/wp-content/uploads/penalis-avatars/a.jpg"></p>';
+pm_assert_same( $sample_html, $rewriter->filter_content( $sample_html ), 'filter_content is noop when rewrite_content is false' );
+
+$content_cfg      = new Penalis_Media_Config(
+	array(
+		'enabled'         => true,
+		'public_url'      => 'https://media.penalis.com',
+		'write_mode'      => 'read-only',
+		'rewrite_content' => true,
+	)
+);
+$content_rewriter = new Penalis_Media_URL_Rewriter( $content_cfg );
+$rewritten_html   = $content_rewriter->filter_content( $sample_html );
+pm_assert_true( false !== strpos( $rewritten_html, 'https://media.penalis.com/wp-content/uploads/2024/05/karya.jpg' ), 'filter_content rewrites YYYY/MM upload URL' );
+pm_assert_true( false !== strpos( $rewritten_html, 'https://media.penalis.com/wp-content/uploads/2024/05/karya-300x200.jpg 300w' ), 'filter_content rewrites srcset URLs in post_content' );
+pm_assert_true( false !== strpos( $rewritten_html, 'https://penalis.com/wp-content/uploads/penalis-avatars/a.jpg' ), 'filter_content leaves penalis-avatars untouched' );
+
+pm_remove_dir_recursive( $tmp_uploads_dir );
 
 echo "OK: {$pm_assertions} assertions passed\n";

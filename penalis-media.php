@@ -54,3 +54,5 @@ spl_autoload_register(
 		}
 	}
 );
+
+add_action( 'plugins_loaded', array( 'Penalis_Media_Plugin', 'init' ), 5 );

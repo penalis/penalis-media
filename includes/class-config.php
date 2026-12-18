@@ -114,6 +114,13 @@ final class Penalis_Media_Config {
 	private int $timeout;
 
 	/**
+	 * Whether inline uploads URLs inside post_content should be rewritten at render time.
+	 *
+	 * @var bool
+	 */
+	private bool $rewrite_content;
+
+	/**
 	 * WordPress environment type (e.g. 'production', 'staging', 'local').
 	 *
 	 * @var string
@@ -138,6 +145,7 @@ final class Penalis_Media_Config {
 			'write_mode'        => defined( 'PENALIS_MEDIA_R2_WRITE_MODE' ) ? (string) PENALIS_MEDIA_R2_WRITE_MODE : 'auto',
 			'cache_control'     => defined( 'PENALIS_MEDIA_R2_CACHE_CONTROL' ) ? (string) PENALIS_MEDIA_R2_CACHE_CONTROL : self::DEFAULT_CACHE_CONTROL,
 			'timeout'           => defined( 'PENALIS_MEDIA_R2_TIMEOUT' ) ? (int) PENALIS_MEDIA_R2_TIMEOUT : self::DEFAULT_TIMEOUT,
+			'rewrite_content'   => defined( 'PENALIS_MEDIA_R2_REWRITE_CONTENT' ) ? (bool) PENALIS_MEDIA_R2_REWRITE_CONTENT : false,
 		);
 
 		return new self( $settings );
@@ -169,6 +177,8 @@ final class Penalis_Media_Config {
 
 		$raw_timeout   = isset( $settings['timeout'] ) ? (int) $settings['timeout'] : self::DEFAULT_TIMEOUT;
 		$this->timeout = max( 3, min( 120, $raw_timeout ) );
+
+		$this->rewrite_content = ! empty( $settings['rewrite_content'] );
 
 		$raw_env = isset( $settings['environment'] ) ? trim( (string) $settings['environment'] ) : '';
 		if ( '' === $raw_env ) {
@@ -304,6 +314,15 @@ final class Penalis_Media_Config {
 	 */
 	public function can_rewrite_urls(): bool {
 		return $this->enabled && '' !== $this->public_url;
+	}
+
+	/**
+	 * Whether inline upload URLs inside post_content should be rewritten on render.
+	 *
+	 * @return bool
+	 */
+	public function rewrite_content_urls(): bool {
+		return $this->can_rewrite_urls() && $this->rewrite_content;
 	}
 
 	/**
@@ -469,6 +488,7 @@ final class Penalis_Media_Config {
 			'access_key_id_masked'   => self::mask_secret( $this->access_key_id ),
 			'has_secret_key'         => '' !== $this->secret_access_key,
 			'public_url'             => $this->public_url,
+			'rewrite_content'        => $this->rewrite_content_urls(),
 			'prefix'                 => $this->prefix,
 			'cache_control'          => $this->cache_control,
 			'timeout'                => $this->timeout,
