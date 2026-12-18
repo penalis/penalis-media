@@ -1,0 +1,172 @@
+name: Build & Release
+
+# Triggered when a version tag is pushed (e.g. v0.1.0, v1.0.0)
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build plugin ZIP and create GitHub Release
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.version.outputs.VERSION }}
+      zip_name: ${{ steps.build.outputs.zip_name }}
+
+    permissions:
+      contents: write  # required to create releases and upload assets
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Extract and verify version
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          PLUGIN_VER=$(grep -E '^\s*\*\s*Version:' penalis-media.php | head -n1 | sed -E 's/.*Version:\s*//' | tr -d '[:space:]')
+          CONST_VER=$(grep -E "define\(\s*'PENALIS_MEDIA_VERSION'" penalis-media.php | head -n1 | sed -E "s/.*'([^']+)'\s*\);/\1/")
+          README_VER=$(grep -E '^Stable tag:' readme.txt | head -n1 | sed -E 's/^Stable tag:\s*//' | tr -d '[:space:]')
+
+          if [[ "$PLUGIN_VER" != "$VERSION" || "$CONST_VER" != "$VERSION" || "$README_VER" != "$VERSION" ]]; then
+            echo "::error::Version mismatch: tag=$VERSION, plugin=$PLUGIN_VER, constant=$CONST_VER, readme=$README_VER"
+            exit 1
+          fi
+
+          grep -Fx "= ${VERSION} =" readme.txt
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+
+      - name: Run verification checks
+        run: |
+          find . -name '*.php' -exec php -l {} +
+          php tests/run-tests.php
+          bash -n scripts/deploy-release.sh
+
+      - name: Build ZIP
+        id: build
+        run: |
+          PLUGIN_SLUG="penalis-media"
+          VERSION="${{ steps.version.outputs.VERSION }}"
+          ZIP_NAME="${PLUGIN_SLUG}-${VERSION}.zip"
+          STAGE_DIR="$(mktemp -d)"
+
+          mkdir -p "${STAGE_DIR}/${PLUGIN_SLUG}"
+
+          cp penalis-media.php "${STAGE_DIR}/${PLUGIN_SLUG}/"
+          cp uninstall.php     "${STAGE_DIR}/${PLUGIN_SLUG}/"
+          cp readme.txt        "${STAGE_DIR}/${PLUGIN_SLUG}/"
+          cp license.txt       "${STAGE_DIR}/${PLUGIN_SLUG}/"
+          cp -r includes       "${STAGE_DIR}/${PLUGIN_SLUG}/"
+
+          (
+            cd "$STAGE_DIR"
+            zip -r "${GITHUB_WORKSPACE}/${ZIP_NAME}" "${PLUGIN_SLUG}/"
+          )
+
+          if unzip -Z1 "${ZIP_NAME}" | grep -qE '^penalis-media/(tests|scripts|docs|\.github|\.git|\.editorconfig|\.gitignore|AGENTS\.md|CLAUDE\.md|README\.md|composer\.json|composer\.lock|phpcs\.xml\.dist|vendor)'; then
+            echo "::error::Development files leaked into the ZIP."
+            exit 1
+          fi
+
+          sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+          rm -rf "$STAGE_DIR"
+
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_name=${ZIP_NAME}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: "v${{ steps.version.outputs.VERSION }}"
+          tag_name: "${{ github.ref_name }}"
+          body: |
+            ## Penalis Media v${{ steps.version.outputs.VERSION }}
+
+            Download the ZIP below and upload it via **WordPress Admin → Plugins → Add New → Upload Plugin**.
+
+            See [readme.txt](https://github.com/${{ github.repository }}/blob/main/readme.txt) for full release notes.
+          files: |
+            ${{ steps.build.outputs.zip_name }}
+            ${{ steps.build.outputs.sha_name }}
+          draft: false
+          prerelease: false
+
+      - name: Upload release ZIP artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: penalis-media-release-zip
+          path: ${{ steps.build.outputs.zip_name }}
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Deploy to production VPS
+    needs: release
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://penalis.com/
+    concurrency:
+      group: penalis-media-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout deployment script
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download release ZIP artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: penalis-media-release-zip
+
+      - name: Upload and atomically deploy release on VPS
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          ZIP_NAME: ${{ needs.release.outputs.zip_name }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          REMOTE_BASE: ${{ secrets.REMOTE_BASE }}
+          POST_DEPLOY_CMD: ${{ secrets.POST_DEPLOY_CMD }}
+        run: |
+          set -euo pipefail
+          REMOTE_BASE="${REMOTE_BASE%/}"
+          if [[ ! "$REMOTE_BASE" =~ ^/[A-Za-z0-9._/-]+$ || "$REMOTE_BASE" == *..* || ! "$POST_DEPLOY_CMD" =~ ^/[A-Za-z0-9._/-]+$ || "$POST_DEPLOY_CMD" == *..* ]]; then
+            echo '::error::Configure valid absolute REMOTE_BASE and POST_DEPLOY_CMD paths in the production environment.'
+            exit 1
+          fi
+          if [[ -z "$SSH_PRIVATE_KEY" || -z "$SSH_KNOWN_HOSTS" || ! "$SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ || ! "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ || ! "$SSH_PORT" =~ ^[0-9]+$ ]]; then
+            echo '::error::Configure the SSH credentials, pinned host key, host, port, and user in the production environment.'
+            exit 1
+          fi
+          [[ -f "$ZIP_NAME" ]]
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/penalis-media-ssh.XXXXXX")"
+          trap 'rm -f "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          options=(-i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=10)
+          archive=".incoming-${VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
+          scp "${options[@]}" -P "$SSH_PORT" "$ZIP_NAME" "${SSH_USER}@${SSH_HOST}:${REMOTE_BASE}/releases/penalis-media/${archive}"
+          remote_command="$(printf 'bash -s -- %q %q %q %q' "$VERSION" "$REMOTE_BASE" "$POST_DEPLOY_CMD" "$archive")"
+          ssh "${options[@]}" -p "$SSH_PORT" "${SSH_USER}@${SSH_HOST}" "$remote_command" < scripts/deploy-release.sh

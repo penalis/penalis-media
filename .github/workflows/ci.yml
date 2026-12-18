@@ -1,0 +1,64 @@
+name: CI
+
+# Runs on every push and pull request targeting the main branch.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+# Cancel stale CI runs on the same ref when new commits arrive.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # PHP 8.2 syntax, WPCS lint, unit tests, deploy script syntax, and metadata.
+  # ---------------------------------------------------------------------------
+  verify:
+    name: PHP 8.2 syntax, WPCS, unit tests, and version alignment
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          tools: composer:v2
+          coverage: none
+
+      - name: Install PHP tooling
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Lint PHP files, enforce WPCS, and check deploy script
+        run: |
+          find . -name '*.php' -not -path './vendor/*' -exec php -l {} +
+          composer lint
+          bash -n scripts/deploy-release.sh
+
+      - name: Run unit tests
+        run: php tests/run-tests.php
+
+      - name: Validate required files and version alignment
+        run: |
+          set -euo pipefail
+          for path in penalis-media.php uninstall.php readme.txt license.txt scripts/deploy-release.sh; do
+            [ -f "$path" ] || { echo "::error::Missing required file: $path"; exit 1; }
+          done
+
+          PLUGIN_VER=$(grep -E '^\s*\*\s*Version:' penalis-media.php | head -n1 | sed -E 's/.*Version:\s*//' | tr -d '[:space:]')
+          CONST_VER=$(grep -E "define\(\s*'PENALIS_MEDIA_VERSION'" penalis-media.php | head -n1 | sed -E "s/.*'([^']+)'\s*\);/\1/")
+          README_VER=$(grep -E '^Stable tag:' readme.txt | head -n1 | sed -E 's/^Stable tag:\s*//' | tr -d '[:space:]')
+
+          echo "header=$PLUGIN_VER constant=$CONST_VER readme=$README_VER"
+          [ -n "$PLUGIN_VER" ]
+          [ "$PLUGIN_VER" = "$CONST_VER" ]
+          [ "$PLUGIN_VER" = "$README_VER" ]
