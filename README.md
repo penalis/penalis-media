@@ -54,12 +54,15 @@ define( 'PENALIS_MEDIA_R2_WRITE_MODE', 'read-only' );
 
 ## Bulk Migration Workflow (`rclone` + WP-CLI)
 
-1. Bulk copy historical year folders (`2021/`..`2026/`) to R2 while excluding local-only folders:
+1. Bulk copy historical year folders (`2021/`..`2026/`) to R2 while excluding local-only folders and PHP files:
    ```bash
    rclone copy /path/to/wp-content/uploads r2:penalis-media/wp-content/uploads \
-     --exclude "penalis-avatars/**" --exclude "rank-math/**" \
+     --exclude "penalis-avatars/**" --exclude "rank-math/**" --exclude "*.php" \
+     --s3-no-head \
+     --header-upload "Cache-Control: public, max-age=31536000, immutable" \
      --transfers 16 --checkers 16 --fast-list
    ```
+   > **Tip (`rclone v1.60.x` + Cloudflare R2):** Pass `--s3-no-head` on older `rclone` builds (such as Ubuntu 24.04's `v1.60.1-DEV`) to skip post-`PUT` `HEAD ?versionId=` integrity checks, which Cloudflare R2 rejects with `HTTP 501 NotImplemented`. You can verify completeness afterward with `rclone check ... --size-only --fast-list --one-way` and `wp penalis-media mark-synced`.
 2. Mark existing attachments as synced (verifying objects exist via `HEAD` first):
    ```bash
    wp penalis-media mark-synced --verify-head --dry-run
