@@ -1511,6 +1511,68 @@ pm_assert_same( 'synced', get_post_meta( 119, Penalis_Media_Offloader::META_STAT
 pm_assert_same( 'v2-new', $fake_client->objects['wp-content/uploads/2026/12/mark-guard.jpg'], 'Regression 5: R2 updated to v2-new' );
 pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/mark-guard.jpg' ), 'Regression 5: v2-new pruned only after R2 upload succeeded' );
 
+// -----------------------------------------------------------------------------
+// 21. Keep-local attachment ID protection (PENALIS_MEDIA_R2_KEEP_LOCAL_IDS)
+// -----------------------------------------------------------------------------
+pm_assert_same(
+	array( 8, 20, 5995 ),
+	Penalis_Media_Config::parse_attachment_id_list( ' 5995, 8, invalid, -2, 20, 8 ' ),
+	'parse_attachment_id_list parses comma/whitespace string, deduplicates, drops invalid, and sorts'
+);
+pm_assert_same(
+	array( 8, 3775 ),
+	Penalis_Media_Config::parse_attachment_id_list( array( 3775, '8', 0, -5, 'abc' ) ),
+	'parse_attachment_id_list handles mixed arrays cleanly'
+);
+pm_assert_same( array( 8 ), Penalis_Media_Config::parse_attachment_id_list( 8 ), 'parse_attachment_id_list accepts integer' );
+pm_assert_same( array(), Penalis_Media_Config::parse_attachment_id_list( '' ), 'parse_attachment_id_list returns empty array for blank string' );
+
+$keep_ids_cfg = new Penalis_Media_Config(
+	array_merge(
+		$base_creds,
+		array(
+			'environment'    => 'production',
+			'remove_local'   => true,
+			'keep_local_ids' => '120, 8',
+		)
+	)
+);
+pm_assert_same( array( 8, 120 ), $keep_ids_cfg->keep_local_ids(), 'keep_local_ids returns normalized sorted IDs' );
+pm_assert_same( true, $keep_ids_cfg->should_keep_local_attachment( 120 ), 'should_keep_local_attachment matches protected ID' );
+pm_assert_same( false, $keep_ids_cfg->should_keep_local_attachment( 121 ), 'should_keep_local_attachment ignores unprotected ID' );
+pm_assert_same( array( 8, 120 ), $keep_ids_cfg->redacted_summary()['keep_local_ids'], 'redacted_summary exposes keep_local_ids' );
+
+$keep_ids_offloader = new Penalis_Media_Offloader( $keep_ids_cfg, $fake_client );
+
+// Protected attachment 120 uploads to R2 (synced) yet keeps local file despite REMOVE_LOCAL=true.
+file_put_contents( $tmp_uploads_dir . '/2026/12/site-logo.png', 'site-logo-bytes' );
+update_post_meta( 120, '_wp_attached_file', '2026/12/site-logo.png' );
+update_post_meta( 120, '_wp_attachment_metadata', array( 'file' => '2026/12/site-logo.png' ) );
+$res_120 = $keep_ids_offloader->offload_attachment( 120, null, false );
+pm_assert_same( true, $res_120['ok'], 'Protected attachment 120 still offloads to R2' );
+pm_assert_same( 'synced', get_post_meta( 120, Penalis_Media_Offloader::META_STATUS, true ), 'Protected attachment 120 marked synced' );
+pm_assert_same( 'site-logo-bytes', $fake_client->objects['wp-content/uploads/2026/12/site-logo.png'], 'Protected attachment 120 uploaded to fake R2' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/site-logo.png' ), 'Protected attachment 120 retains local copy despite REMOVE_LOCAL=true' );
+$meta_120 = get_post_meta( 120, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( true, $meta_120['local_kept'], 'Protected attachment 120 records local_kept=true' );
+
+// prune_attachment_local skips protected attachment 120 and keeps file intact.
+$prune_120 = $keep_ids_offloader->prune_attachment_local( 120, true, false );
+pm_assert_same( false, $prune_120['ok'], 'prune_attachment_local refuses protected attachment 120' );
+pm_assert_same( 'skipped', $prune_120['status'], 'prune_attachment_local reports skipped for protected ID' );
+pm_assert_true( ! empty( $prune_120['skipped'] ), 'prune_attachment_local sets skipped flag for protected ID' );
+pm_assert_true( file_exists( $tmp_uploads_dir . '/2026/12/site-logo.png' ), 'Protected attachment 120 remains on disk after prune call' );
+
+// Unprotected attachment 121 still gets pruned normally.
+file_put_contents( $tmp_uploads_dir . '/2026/12/user-photo.jpg', 'user-photo-bytes' );
+update_post_meta( 121, '_wp_attached_file', '2026/12/user-photo.jpg' );
+update_post_meta( 121, '_wp_attachment_metadata', array( 'file' => '2026/12/user-photo.jpg' ) );
+$res_121 = $keep_ids_offloader->offload_attachment( 121, null, false );
+pm_assert_same( true, $res_121['ok'], 'Unprotected attachment 121 offloads normally' );
+pm_assert_true( ! file_exists( $tmp_uploads_dir . '/2026/12/user-photo.jpg' ), 'Unprotected attachment 121 pruned locally when REMOVE_LOCAL=true' );
+$meta_121 = get_post_meta( 121, Penalis_Media_Offloader::META_DATA, true );
+pm_assert_same( false, $meta_121['local_kept'], 'Unprotected attachment 121 records local_kept=false' );
+
 pm_remove_dir_recursive( $tmp_uploads_dir );
 
 echo "OK: {$pm_assertions} assertions passed\n";

@@ -126,6 +126,10 @@ final class Penalis_Media_CLI {
 				'value'   => ! empty( $summary['should_remove_local'] ) ? 'true' : 'false',
 			),
 			array(
+				'setting' => 'keep_local_ids',
+				'value'   => ! empty( $summary['keep_local_ids'] ) ? implode( ',', $summary['keep_local_ids'] ) : '(none)',
+			),
+			array(
 				'setting' => 'attachments_total',
 				'value'   => (string) $stats['total'],
 			),
@@ -509,6 +513,9 @@ final class Penalis_Media_CLI {
 	 * default: 0
 	 * ---
 	 *
+	 * [--exclude-ids=<ids>]
+	 * : Comma-separated attachment IDs to preserve locally in addition to PENALIS_MEDIA_R2_KEEP_LOCAL_IDS.
+	 *
 	 * @subcommand prune-local
 	 * @param string[]             $args       Positional arguments.
 	 * @param array<string, mixed> $assoc_args Named CLI flags.
@@ -517,9 +524,16 @@ final class Penalis_Media_CLI {
 	public function prune_local( array $args, array $assoc_args ): void {
 		unset( $args );
 
-		$dry_run     = isset( $assoc_args['dry-run'] );
-		$verify_head = isset( $assoc_args['verify-head'] );
-		$limit       = isset( $assoc_args['limit'] ) ? max( 0, (int) $assoc_args['limit'] ) : 0;
+		$dry_run         = isset( $assoc_args['dry-run'] );
+		$verify_head     = isset( $assoc_args['verify-head'] );
+		$limit           = isset( $assoc_args['limit'] ) ? max( 0, (int) $assoc_args['limit'] ) : 0;
+		$cli_exclude_ids = isset( $assoc_args['exclude-ids'] )
+			? Penalis_Media_Config::parse_attachment_id_list( $assoc_args['exclude-ids'] )
+			: array();
+		$exclude_map     = array_fill_keys(
+			array_merge( $this->config->keep_local_ids(), $cli_exclude_ids ),
+			true
+		);
 
 		if ( ! $dry_run && ! $this->config->can_write() ) {
 			\WP_CLI::error( $this->config->write_guard_reason() );
@@ -545,6 +559,11 @@ final class Penalis_Media_CLI {
 			foreach ( $ids as $att_id ) {
 				$last_id = $att_id;
 				if ( 'synced' !== (string) get_post_meta( $att_id, Penalis_Media_Offloader::META_STATUS, true ) ) {
+					continue;
+				}
+
+				if ( isset( $exclude_map[ $att_id ] ) ) {
+					++$skipped;
 					continue;
 				}
 

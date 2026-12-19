@@ -496,7 +496,7 @@ final class Penalis_Media_Offloader {
 				);
 			}
 
-			if ( $this->config->should_remove_local() ) {
+			if ( $this->config->should_remove_local() && ! $this->config->should_keep_local_attachment( $attachment_id ) ) {
 				foreach ( $merged_synced as $rel ) {
 					if ( self::is_excluded_relative_path( $rel ) || '' === $this->config->object_key( $rel ) ) {
 						continue;
@@ -1119,7 +1119,8 @@ final class Penalis_Media_Offloader {
 	/**
 	 * Delete local copies of an already-synced attachment to reclaim VPS disk space.
 	 *
-	 * Never touches excluded local-only folders (`penalis-avatars/`, `rank-math/`)
+	 * Never touches excluded local-only folders (`penalis-avatars/`, `rank-math/`),
+	 * attachments listed in `PENALIS_MEDIA_R2_KEEP_LOCAL_IDS`,
 	 * or attachments synced to a different bucket.
 	 *
 	 * @param int  $attachment_id Attachment post ID.
@@ -1135,6 +1136,17 @@ final class Penalis_Media_Offloader {
 				'files_removed' => 0,
 				'bytes_freed'   => 0,
 				'error'         => 'Invalid attachment ID.',
+				'skipped'       => true,
+			);
+		}
+
+		if ( $this->config->should_keep_local_attachment( $attachment_id ) ) {
+			return array(
+				'ok'            => false,
+				'status'        => 'skipped',
+				'files_removed' => 0,
+				'bytes_freed'   => 0,
+				'error'         => 'Attachment is protected by PENALIS_MEDIA_R2_KEEP_LOCAL_IDS.',
 				'skipped'       => true,
 			);
 		}

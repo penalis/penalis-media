@@ -27,6 +27,7 @@ define( 'PENALIS_MEDIA_R2_PUBLIC_URL', 'https://media.penalis.com' );
 // Optional settings (defaults shown)
 define( 'PENALIS_MEDIA_R2_PREFIX', 'wp-content/uploads' );
 define( 'PENALIS_MEDIA_R2_REMOVE_LOCAL', false ); // Enable true after soak period
+define( 'PENALIS_MEDIA_R2_KEEP_LOCAL_IDS', '' ); // Optional comma-separated attachment IDs kept locally (e.g. '8,20,3775,5995')
 define( 'PENALIS_MEDIA_R2_WRITE_MODE', 'auto' );  // 'auto' | 'read-only' | 'force-write'
 define( 'PENALIS_MEDIA_R2_REWRITE_CONTENT', true ); // Verifies attachment synced status before rewriting inline YYYY/MM/... URLs
 define( 'PENALIS_MEDIA_R2_CACHE_CONTROL', 'public, max-age=31536000, immutable' );
@@ -83,6 +84,7 @@ define( 'PENALIS_MEDIA_R2_WRITE_MODE', 'read-only' );
    wp penalis-media prune-local --verify-head --dry-run
    wp penalis-media prune-local --verify-head
    ```
+   > **Tip (preserving site branding assets locally):** Add static/branding attachment IDs (for example logo, favicon, default avatar, and default OG image) to `PENALIS_MEDIA_R2_KEEP_LOCAL_IDS` in `wp-config.php`, or pass `--exclude-ids=8,20,3775,5995` on `prune-local`, so those small files stay accessible at `/wp-content/uploads/...` while remaining synced to R2.
 
 ## Development & Quality Checks
 

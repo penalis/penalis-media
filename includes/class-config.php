@@ -121,6 +121,13 @@ final class Penalis_Media_Config {
 	private bool $rewrite_content;
 
 	/**
+	 * Attachment IDs whose local files must always be preserved (never pruned).
+	 *
+	 * @var int[]
+	 */
+	private array $keep_local_ids;
+
+	/**
 	 * WordPress environment type (e.g. 'production', 'staging', 'local').
 	 *
 	 * @var string
@@ -146,6 +153,7 @@ final class Penalis_Media_Config {
 			'cache_control'     => defined( 'PENALIS_MEDIA_R2_CACHE_CONTROL' ) ? (string) PENALIS_MEDIA_R2_CACHE_CONTROL : self::DEFAULT_CACHE_CONTROL,
 			'timeout'           => defined( 'PENALIS_MEDIA_R2_TIMEOUT' ) ? (int) PENALIS_MEDIA_R2_TIMEOUT : self::DEFAULT_TIMEOUT,
 			'rewrite_content'   => defined( 'PENALIS_MEDIA_R2_REWRITE_CONTENT' ) ? (bool) PENALIS_MEDIA_R2_REWRITE_CONTENT : false,
+			'keep_local_ids'    => defined( 'PENALIS_MEDIA_R2_KEEP_LOCAL_IDS' ) ? PENALIS_MEDIA_R2_KEEP_LOCAL_IDS : array(),
 		);
 
 		return new self( $settings );
@@ -179,6 +187,7 @@ final class Penalis_Media_Config {
 		$this->timeout = max( 3, min( 120, $raw_timeout ) );
 
 		$this->rewrite_content = ! empty( $settings['rewrite_content'] );
+		$this->keep_local_ids  = self::parse_attachment_id_list( $settings['keep_local_ids'] ?? array() );
 
 		$raw_env = isset( $settings['environment'] ) ? trim( (string) $settings['environment'] ) : '';
 		if ( '' === $raw_env ) {
@@ -293,6 +302,64 @@ final class Penalis_Media_Config {
 	 */
 	public function environment(): string {
 		return $this->environment;
+	}
+
+	/**
+	 * Get attachment IDs configured to always retain local copies.
+	 *
+	 * @return int[]
+	 */
+	public function keep_local_ids(): array {
+		return $this->keep_local_ids;
+	}
+
+	/**
+	 * Check whether an attachment ID is protected from local file removal.
+	 *
+	 * @param int $attachment_id Attachment post ID.
+	 * @return bool
+	 */
+	public function should_keep_local_attachment( int $attachment_id ): bool {
+		return $attachment_id > 0 && in_array( $attachment_id, $this->keep_local_ids, true );
+	}
+
+	/**
+	 * Parse a comma/whitespace-separated string, array, or integer into unique sorted positive attachment IDs.
+	 *
+	 * @param mixed $raw Raw ID list from wp-config.php constant or WP-CLI option.
+	 * @return int[]
+	 */
+	public static function parse_attachment_id_list( $raw ): array {
+		$tokens = array();
+
+		if ( is_array( $raw ) ) {
+			$tokens = $raw;
+		} elseif ( is_int( $raw ) ) {
+			$tokens = array( $raw );
+		} elseif ( is_string( $raw ) && '' !== trim( $raw ) ) {
+			$split  = preg_split( '/[\s,]+/', trim( $raw ) );
+			$tokens = is_array( $split ) ? $split : array();
+		}
+
+		$ids = array();
+		foreach ( $tokens as $token ) {
+			if ( is_int( $token ) ) {
+				$value = $token;
+			} elseif ( is_string( $token ) && 1 === preg_match( '/^\d+$/', trim( $token ) ) ) {
+				$value = (int) trim( $token );
+			} else {
+				continue;
+			}
+
+			if ( $value > 0 ) {
+				$ids[ $value ] = $value;
+			}
+		}
+
+		$result = array_values( $ids );
+		sort( $result, SORT_NUMERIC );
+
+		return $result;
 	}
 
 	/**
@@ -528,6 +595,7 @@ final class Penalis_Media_Config {
 			'write_guard_reason'     => $this->write_guard_reason(),
 			'remove_local_requested' => $this->remove_local,
 			'should_remove_local'    => $this->should_remove_local(),
+			'keep_local_ids'         => $this->keep_local_ids,
 			'account_id'             => $this->account_id,
 			'bucket'                 => $this->bucket,
 			'access_key_id_masked'   => self::mask_secret( $this->access_key_id ),

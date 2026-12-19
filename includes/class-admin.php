@@ -386,6 +386,16 @@ final class Penalis_Media_Admin {
 						</td>
 					</tr>
 					<tr>
+						<th scope="row"><?php esc_html_e( 'Keep Local IDs', 'penalis-media' ); ?></th>
+						<td>
+							<?php if ( ! empty( $summary['keep_local_ids'] ) && is_array( $summary['keep_local_ids'] ) ) : ?>
+								<code><?php echo esc_html( implode( ', ', $summary['keep_local_ids'] ) ); ?></code>
+							<?php else : ?>
+								<?php esc_html_e( 'None (all synced attachments eligible for pruning)', 'penalis-media' ); ?>
+							<?php endif; ?>
+						</td>
+					</tr>
+					<tr>
 						<th scope="row"><?php esc_html_e( 'Cache-Control Header', 'penalis-media' ); ?></th>
 						<td><code><?php echo esc_html( (string) $summary['cache_control'] ); ?></code></td>
 					</tr>
