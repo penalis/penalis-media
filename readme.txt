@@ -4,7 +4,7 @@ Tags: cloudflare, r2, media, offload, cdn, s3
 Requires at least: 6.4
 Tested up to: 7.2
 Requires PHP: 8.2
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -24,6 +24,11 @@ Key features:
 * Clean WP-CLI tooling (`wp penalis-media status|test-connection|mark-synced|offload|verify|prune-local`) for `rclone` bulk migrations and disk cleanup.
 
 == Changelog ==
+
+= 1.0.2 =
+* Add optional `PENALIS_MEDIA_R2_KEEP_LOCAL_IDS` constant in `wp-config.php` to retain local copies of specified synced attachment IDs (such as site logos, favicons, default avatars, and default OG images) during both `PENALIS_MEDIA_R2_REMOVE_LOCAL` and `wp penalis-media prune-local`.
+* Add `--exclude-ids=<ids>` flag to `wp penalis-media prune-local` to exclude additional attachment IDs per run.
+* Display `Keep Local IDs` in **Settings → Penalis Media** diagnostics and `keep_local_ids` in `wp penalis-media status`.
 
 = 1.0.1 =
 * Track per-file `synced_files` and `failed_files` in `_penalis_media_r2` so already-synced variants continue serving from R2 during partial sub-size failures and retries upload only missing or failed variants without re-reading pruned local files.
